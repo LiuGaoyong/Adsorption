@@ -15,7 +15,8 @@ an energy window of the lowest one as the reference set. For every run it
 then reports
 
 * the budget (number of relaxations, usable or not),
-* the recall: the share of the reference minima the run reached,
+* the recall: the share of the reference minima the run reached, and how
+  often it reached each of them,
 * whether the run reached the pooled lowest energy within 0.1 eV, and
 * which published configurations it recovered.
 
@@ -188,8 +189,8 @@ def analyse_runs(
     runs: Mapping[str, Sequence[Atoms]],
     *,
     window: float = 0.3,
-    tau_f: float = 0.1,
-    tau_e: float = 0.02,
+    tau_f: float = 0.2,
+    tau_e: float = 0.05,
     r_cut: float = 6.0,
     length: int = 32,
     valid_labels: Sequence[str] = VALID_LABELS,
@@ -282,6 +283,9 @@ def analyse_runs(
     for name in runs:
         mine = owners == name
         found = {int(value) for value in minimum[mine]} & reference_ids
+        counts = Counter(
+            int(value) for value in minimum[mine] if int(value) in reference_ids
+        )
         best = float(energies[mine].min()) if mine.any() else None
         arm, tag, seed = split_run_name(name)
         row: dict[str, Any] = {
@@ -293,6 +297,9 @@ def analyse_runs(
             "n_usable": int(mine.sum()),
             "n_minima_found": len(found),
             "minimum_ids": sorted(found),
+            "minimum_hits": {
+                str(key): int(counts[key]) for key in sorted(counts)
+            },
             "recall": len(found) / len(reference_ids),
             "e_lowest": best,
             "success": bool(

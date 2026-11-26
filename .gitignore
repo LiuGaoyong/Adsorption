@@ -219,3 +219,16 @@ examples/**/run.yaml
 
 # Heavy-compute campaigns (slurm); kept out of git on purpose
 campaigns/
+examples/dft-ref-case/benchmark/results*/
+examples/dft-ref-case/benchmark/bench-*.out
+examples/dft-ref-case/benchmark/bench-*.err
+# Relaxation outputs of the reference cases pulled from the cluster
+examples/dft-ref-case/*/manual-relaxed/
+examples/dft-ref-case/*/calib/
+examples/dft-ref-case/*/analysis*/
+examples/dft-ref-case/calib-logs/
+examples/dft-ref-case/calib-*.json
+examples/dft-ref-case/calib-*.out
+examples/dft-ref-case/calib-*.err
+examples/dft-ref-case/*/analysis/
+examples/dft-ref-case/*/relax-*.out

@@ -1,0 +1,16 @@
+# Options of `adsorption-relax run` for the parallel benchmark: the settings
+# of Cu211__CO/relax.yaml with the model path written out and without the
+# reference relaxations (they run serially in the driver and are not part of
+# the timed loop). The engine, the worker count and the thread budget are
+# given on the command line by bench.sbatch.
+calculator:
+  name: nequip
+  options:
+    model_path: ~/.local/nequip-oam-0.1/NequIP-OAM-S-0.1.nequip.pth
+    device: cpu
+fmax: 0.05
+max_steps: 300
+optimizer: LBFGS
+free_layers: 9
+lj_prerelax: false
+reference: false

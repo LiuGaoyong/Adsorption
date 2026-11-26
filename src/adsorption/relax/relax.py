@@ -60,6 +60,9 @@ __all__ = [
 ENGINES = ("auto", "serial", "joblib", "ray")
 """Parallel engines of :func:`run_relax`."""
 
+_INFLIGHT_FACTOR = 4
+"""Frames in flight per Ray actor; also the size of the reorder buffer."""
+
 _THREAD_ENV = (
     "OMP_NUM_THREADS",
     "MKL_NUM_THREADS",
@@ -491,6 +494,26 @@ class _RelaxActor:
         """
         return _relax_frame(atoms, int(n_substrate), self._settings, 0)
 
+    def relax_indexed(
+        self,
+        index: int,
+        atoms: Atoms,
+        n_substrate: int,
+    ) -> tuple[int, Atoms, dict[str, Any]]:
+        """Relax one frame and return it with its position in the input.
+
+        Args:
+            index: Position of the frame in the input sequence.
+            atoms: The placed structure.
+            n_substrate: Number of substrate atoms.
+
+        Returns:
+            tuple[int, Atoms, dict[str, Any]]: The index, the relaxed
+            structure and its record.
+        """
+        relaxed, record = self.relax(atoms, n_substrate)
+        return int(index), relaxed, record
+
 
 def _ray_available() -> bool:
     """Return whether the optional Ray dependency can be imported."""
@@ -565,6 +588,14 @@ def _iter_ray(
     the CPUs the cluster advertises. Every actor reserves ``cpus_per_actor``
     CPUs and uses as many Torch threads.
 
+    Results are taken from the pool as they complete and put back in input
+    order here. ``ActorPool.map`` would do that too, but it hands an actor
+    its next frame only when the result of its previous one has been
+    consumed, in order: one long relaxation then idles every actor that
+    finishes after it. The number of frames in flight is bounded by
+    ``_INFLIGHT_FACTOR`` times the actor count, which also bounds the
+    reorder buffer.
+
     Args:
         items: ``(structure, n_substrate)`` pairs.
         settings: The relaxation settings.
@@ -600,9 +631,32 @@ def _iter_ray(
         remote = ray.remote(num_cpus=cpus)(_RelaxActor)
         actors = [remote.remote(settings, cpus) for _ in range(count)]
         pool = ActorPool(actors)
-        yield from pool.map(
-            lambda actor, item: actor.relax.remote(item[0], item[1]), items
-        )
+        window = _INFLIGHT_FACTOR * count
+        queue = iter(enumerate(items))
+        buffer: dict[int, tuple[Atoms, dict[str, Any]]] = {}
+        pending = 0
+        next_index = 0
+        exhausted = False
+        while True:
+            while not exhausted and pending < window and len(buffer) < window:
+                try:
+                    index, (atoms, size) = next(queue)
+                except StopIteration:
+                    exhausted = True
+                    break
+                pool.submit(
+                    lambda actor, item: actor.relax_indexed.remote(*item),
+                    (index, atoms, size),
+                )
+                pending += 1
+            if pending == 0:
+                break
+            index, relaxed, record = pool.get_next_unordered()
+            pending -= 1
+            buffer[index] = (relaxed, record)
+            while next_index in buffer:
+                yield buffer.pop(next_index)
+                next_index += 1
     finally:
         for actor in actors:
             ray.kill(actor)
@@ -775,7 +829,16 @@ def run_relax(
     todo = [index for index in range(first, last) if index not in done]
     sizes = {index: _n_substrate(frames[index], n_substrate) for index in todo}
 
+    workers = max(int(n_jobs), 1)
+    resolved = _resolve_engine(engine, workers)
+    threads = int(threads_per_worker) or (1 if resolved != "serial" else 0)
+    cpus = int(cpus_per_actor) if cpus_per_actor else max(threads, 1)
+
     if reference:
+        # The references are relaxed in this process. Torch would otherwise
+        # take every CPU of the node for these small structures, which is
+        # far slower than the budget of one worker.
+        _set_threads(cpus if resolved == "ray" else threads)
         references = reference_energies(
             [frames[index] for index in range(first, last)],
             settings,
@@ -785,15 +848,11 @@ def run_relax(
             json.dumps(references, indent=2) + "\n", encoding="utf-8"
         )
 
-    workers = max(int(n_jobs), 1)
-    resolved = _resolve_engine(engine, workers)
-    threads = int(threads_per_worker) or (1 if resolved != "serial" else 0)
     items = [(frames[index], sizes[index]) for index in todo]
     pool_info: dict[str, Any] = {"n_actors": 0, "cpus_per_actor": None}
     if not items:
         results: Iterable[tuple[Atoms, dict[str, Any]]] = ()
     elif resolved == "ray":
-        cpus = int(cpus_per_actor) if cpus_per_actor else max(threads, 1)
         results = _iter_ray(
             items, settings, workers, cpus, ray_address, pool_info
         )

@@ -84,8 +84,13 @@ relaxations (22 000 more for the ablation of `Cu211__CO`), so relax the
 manual starts and the small rungs first; every run resumes.
 
 `relax.yaml` frees the layers the paper frees and asks for the gas-phase and
-clean-slab references. `relax.sbatch` is a template: adapt the partition, the
-environment and the CPU count. `recall.sh` names the runs `arm/rung@seed`,
+clean-slab references. `relax.sbatch` is written for SCNetHPC-HF (one
+exclusive 128-CPU node, the `graphatoms` pixi environment, Ray actors with
+four CPUs each; `CPUS_PER_ACTOR` and `ACTORS` override it): adapt the
+partition, the environment and the CPU count elsewhere. The engine and the
+thread budget come from [`benchmark/`](benchmark/README.md), which measured
+Ray and joblib at one to sixteen threads per worker on one case.
+`recall.sh` names the runs `arm/rung@seed`,
 so the report gives, for each arm and rung, the recall over the seeds and
 the first-passage budget. The published configurations are matched by the
 geometric criteria of `reference.yaml` (contacts, site kind, azimuth, tilt),

@@ -154,8 +154,8 @@ def _recall(args: argparse.Namespace) -> int:
     report = analyse_runs(
         runs,
         window=float(_pick(args, config, "window", 0.3)),
-        tau_f=float(_pick(args, config, "tau_f", 0.1)),
-        tau_e=float(_pick(args, config, "tau_e", 0.02)),
+        tau_f=float(_pick(args, config, "tau_f", 0.2)),
+        tau_e=float(_pick(args, config, "tau_e", 0.05)),
         require_converged=not args.include_unconverged,
         references=references,
     )
