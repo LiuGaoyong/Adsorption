@@ -17,18 +17,31 @@ Two parts of the protocol depend on the site:
   outward side of the site (``u . n > 0`` with ``n`` the site normal) enter the
   enumeration; the realised ``n_oa`` is then about half the request. The
   default keeps the full sphere.
+
+With ``d_mode="adaptive"`` the distance array depends on the direction and
+the orientation as well: for every pair of them the generator takes the
+smallest overlap-free anchor distance ``d*`` of
+:func:`adsorption.geometry.adaptive_contact` and spaces ``n_d`` distances
+evenly between ``max(d*, d_floor)`` and ``rho_c + d_pad``, with ``rho_c`` the
+largest distance of an adsorbate atom from its centre of mass. The bound
+adsorbate then only carries ``n_d`` and the upper end point.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from adsorption.generate.orientation import OrientationShape, build_orientation
-from adsorption.geometry.contact import contact_distance
+from adsorption.geometry.contact import (
+    DEFAULT_ADAPTIVE_D_FLOOR,
+    DEFAULT_ADAPTIVE_D_PAD,
+    adsorbate_radius,
+    contact_distance,
+)
 from adsorption.geometry.distance import distance_array
 from adsorption.geometry.grids import DirectionGrid, FibonacciGrid
 from adsorption.geometry.rotations import RotationSet
@@ -40,16 +53,33 @@ if TYPE_CHECKING:
 __all__ = [
     "BoundAdsorbate",
     "DEFAULT_D_CONTACT_SCALE",
+    "DEFAULT_D_FLOOR",
     "DEFAULT_D_MAX",
     "DEFAULT_D_MAX_RADIUS_SCALE",
     "DEFAULT_D_MIN",
     "DEFAULT_D_MIN_RADIUS_SCALE",
+    "DEFAULT_D_MODE",
+    "DEFAULT_D_PAD",
     "DEFAULT_HEMISPHERE",
     "DEFAULT_N_D",
     "DEFAULT_N_OA",
     "DEFAULT_N_ROT",
+    "DistanceMode",
     "Sampling",
 ]
+
+type DistanceMode = Literal["array", "adaptive"]
+"""``"array"``: one distance array per binding; ``"adaptive"``: one per
+direction and orientation, starting at the smallest overlap-free distance."""
+
+DEFAULT_D_MODE: DistanceMode = "array"
+"""Default distance mode."""
+
+DEFAULT_D_FLOOR = DEFAULT_ADAPTIVE_D_FLOOR
+"""Default smallest lower end point of the adaptive array, in Angstrom."""
+
+DEFAULT_D_PAD = DEFAULT_ADAPTIVE_D_PAD
+"""Default distance added to ``rho_c`` for the adaptive upper end point."""
 
 DEFAULT_N_OA = 200
 """Default number of approach directions (the protocol value of ``N``)."""
@@ -90,9 +120,16 @@ class BoundAdsorbate:
         rigid: The rigid adsorbate.
         directions: Unit approach directions, shape ``(n_oa, 3)``.
         orientation: The rotation set.
-        distances: Anchor-centre distances, shape ``(n_d,)``.
+        distances: Anchor-centre distances, shape ``(n_d,)``. In the adaptive
+            mode they only fix ``n_d``; the generator replaces them per
+            direction and orientation.
         direction_indices: Index of every direction in the full grid, shape
             ``(n_oa,)``; the identity when the grid is unfiltered.
+        d_mode: ``"array"`` or ``"adaptive"``.
+        d_floor: Smallest lower end point of the adaptive array.
+        d_hi: Upper end point of the adaptive array, ``rho_c + d_pad``.
+        d_contact_scale: Coefficient of the pairwise floor used by the
+            adaptive lower end point.
     """
 
     rigid: RigidAdsorbate
@@ -100,6 +137,10 @@ class BoundAdsorbate:
     orientation: RotationSet
     distances: np.ndarray
     direction_indices: np.ndarray | None = None
+    d_mode: DistanceMode = DEFAULT_D_MODE
+    d_floor: float = DEFAULT_D_FLOOR
+    d_hi: float | None = None
+    d_contact_scale: float = 1.0
 
     def __post_init__(self) -> None:
         """Validate the grid shapes and sizes."""
@@ -129,6 +170,15 @@ class BoundAdsorbate:
         object.__setattr__(self, "directions", directions)
         object.__setattr__(self, "distances", distances)
         object.__setattr__(self, "direction_indices", indices)
+        if self.d_mode not in ("array", "adaptive"):
+            raise ValueError(f"Unknown d_mode: {self.d_mode!r}.")
+        if self.d_mode == "adaptive" and self.d_hi is None:
+            raise ValueError("An adaptive binding needs d_hi.")
+
+    @property
+    def adaptive(self) -> bool:
+        """Return whether the distances depend on direction and orientation."""
+        return self.d_mode == "adaptive"
 
     @property
     def n_oa(self) -> int:
@@ -155,8 +205,19 @@ class BoundAdsorbate:
 
         Returns:
             Mapping[str, Any]: ``n_oa``, ``n_rot``, ``n_d``, the rotation set
-            name and the realised distance bounds.
+            name and the realised distance bounds; in the adaptive mode the
+            lower bound is ``"adaptive"`` and ``d_floor`` is added.
         """
+        if self.adaptive:
+            return {
+                "n_oa": self.n_oa,
+                "n_rot": self.n_rot,
+                "n_d": self.n_d,
+                "orientation": getattr(self.orientation, "name", ""),
+                "d_min": "adaptive",
+                "d_floor": float(self.d_floor),
+                "d_max": float(self.d_hi),  # type: ignore[arg-type]
+            }
         return {
             "n_oa": self.n_oa,
             "n_rot": self.n_rot,
@@ -191,6 +252,10 @@ class Sampling:
             geometric screen.
         hemisphere: Whether to keep only the directions on the outward side
             of the site.
+        d_mode: ``"array"`` for one distance array per binding (the
+            default), ``"adaptive"`` for one per direction and orientation.
+        d_floor: Smallest lower end point of the adaptive array, in Angstrom.
+        d_pad: Distance added to ``rho_c`` for the adaptive upper end point.
         distances: Explicit distance array; overrides the bounds.
         orientation: Explicit rotation set; overrides ``orientation_kind``
             and ``n_rot``.
@@ -207,6 +272,9 @@ class Sampling:
     d_max_radius_scale: float = DEFAULT_D_MAX_RADIUS_SCALE
     d_contact_scale: float = DEFAULT_D_CONTACT_SCALE
     hemisphere: bool = DEFAULT_HEMISPHERE
+    d_mode: DistanceMode = DEFAULT_D_MODE
+    d_floor: float = DEFAULT_D_FLOOR
+    d_pad: float = DEFAULT_D_PAD
     distances: Sequence[float] | np.ndarray | None = None
     orientation: RotationSet | None = None
     orientation_kind: OrientationShape = "auto"
@@ -247,6 +315,24 @@ class Sampling:
             if not np.all(np.isfinite(values)):
                 raise ValueError("distances must be finite.")
             object.__setattr__(self, "distances", values)
+        if self.d_mode not in ("array", "adaptive"):
+            raise ValueError(
+                f"d_mode must be 'array' or 'adaptive', got {self.d_mode!r}."
+            )
+        for name in ("d_floor", "d_pad"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be non-negative, got {value}.")
+        if self.d_mode == "adaptive" and self.distances is not None:
+            raise ValueError(
+                "An explicit distance array cannot be combined with "
+                "d_mode='adaptive'."
+            )
+
+    @property
+    def adaptive(self) -> bool:
+        """Return whether the distances depend on direction and orientation."""
+        return self.d_mode == "adaptive"
 
     @property
     def site_dependent(self) -> bool:
@@ -257,7 +343,7 @@ class Sampling:
         active.
         """
         return bool(self.hemisphere) or (
-            self.distances is None and self.d_min is None
+            self.distances is None and self.d_min is None and not self.adaptive
         )
 
     def _directions(
@@ -291,6 +377,13 @@ class Sampling:
         """Return the anchor-distance array of one binding."""
         if self.distances is not None:
             return np.asarray(self.distances, dtype=float)
+        if self.adaptive:
+            high = self._adaptive_hi(rigid)
+            return distance_array(
+                float(self.d_floor),
+                max(high, float(self.d_floor)),
+                n=int(self.n_d),
+            )
         if self.d_min is None:
             if site is None:
                 raise ValueError(
@@ -320,6 +413,10 @@ class Sampling:
                 f"exceeds d_max={d_max:.3f} A. Raise d_max or set d_min."
             )
         return distance_array(d_min, d_max, n=int(self.n_d))
+
+    def _adaptive_hi(self, rigid: RigidAdsorbate) -> float:
+        """Return the adaptive upper end point ``rho_c + d_pad``."""
+        return adsorbate_radius(rigid.atoms) + float(self.d_pad)
 
     def bind(
         self,
@@ -355,6 +452,10 @@ class Sampling:
             orientation=orientation,
             distances=self._distances(rigid, site),
             direction_indices=indices,
+            d_mode=self.d_mode,
+            d_floor=float(self.d_floor),
+            d_hi=self._adaptive_hi(rigid) if self.adaptive else None,
+            d_contact_scale=float(self.d_contact_scale),
         )
 
     def with_n_oa(self, n_oa: int) -> Sampling:
@@ -396,6 +497,9 @@ class Sampling:
             "d_min_radius_scale": float(self.d_min_radius_scale),
             "d_max_radius_scale": float(self.d_max_radius_scale),
             "d_contact_scale": float(self.d_contact_scale),
+            "d_mode": self.d_mode,
+            "d_floor": float(self.d_floor),
+            "d_pad": float(self.d_pad),
             "orientation_kind": self.orientation_kind,
             "grid": getattr(self.grid, "name", "fibonacci"),
         }

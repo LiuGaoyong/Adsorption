@@ -77,4 +77,17 @@ __all__ = [
     "Trial",
     "TrialDeduplicator",
     "Verdict",
+    "GeometricTolerance",
+    "GeometricToleranceMixin",
 ]
+
+_SYSTEM_EXPORTS = frozenset({"GeometricTolerance", "GeometricToleranceMixin"})
+
+
+def __getattr__(name: str) -> object:
+    """Import the GraphAtoms-backed system module only when it is used."""
+    if name in _SYSTEM_EXPORTS:
+        from adsorption import system  # noqa: PLC0415
+
+        return getattr(system, name)
+    raise AttributeError(f"module 'adsorption' has no attribute {name!r}")

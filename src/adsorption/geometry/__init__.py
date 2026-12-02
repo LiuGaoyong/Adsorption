@@ -29,7 +29,13 @@ from adsorption.geometry.constants import (
     default_skin,
 )
 from adsorption.geometry.contact import (
+    DEFAULT_ADAPTIVE_D_FLOOR,
+    DEFAULT_ADAPTIVE_D_PAD,
     DEFAULT_SIGMA,
+    adaptive_bounds,
+    adaptive_contact,
+    adaptive_environment,
+    adsorbate_radius,
     contact_distance,
     pair_floor,
 )
@@ -78,6 +84,8 @@ from adsorption.geometry.sites import (
 __all__ = [
     "Anchor",
     "AutoSites",
+    "DEFAULT_ADAPTIVE_D_FLOOR",
+    "DEFAULT_ADAPTIVE_D_PAD",
     "DEFAULT_SIGMA",
     "DELTA_NBR",
     "DirectionGrid",
@@ -103,6 +111,10 @@ __all__ = [
     "SiteSpec",
     "SuperFibonacciSO3",
     "TopLayerSites",
+    "adaptive_bounds",
+    "adaptive_contact",
+    "adaptive_environment",
+    "adsorbate_radius",
     "apply_quaternion",
     "axis_angle_quaternion",
     "build_site",

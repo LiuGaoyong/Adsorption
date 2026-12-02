@@ -12,7 +12,7 @@ resolution-markers = [
 
 [[package]]
 name = "adsorption"
-version = "0.3.0"
+version = "0.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "arrayff" },
@@ -54,7 +54,7 @@ dev = [
 requires-dist = [
     { name = "arrayff", specifier = ">=0.0.2" },
     { name = "ase" },
-    { name = "graphatoms", specifier = ">=3.0" },
+    { name = "graphatoms", specifier = ">=3.1" },
     { name = "hydra-core" },
     { name = "joblib" },
     { name = "nequip", marker = "extra == 'nequip'", specifier = ">=0.17.0" },
@@ -836,11 +836,12 @@ http = [
 
 [[package]]
 name = "graphatoms"
-version = "3.0.0"
+version = "3.1.0"
 source = { registry = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple" }
 dependencies = [
     { name = "array-api-compat" },
     { name = "array-api-extra" },
+    { name = "arrayff" },
     { name = "ase" },
     { name = "h5py" },
     { name = "hydra-core" },
@@ -858,9 +859,9 @@ dependencies = [
     { name = "tomli-w" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/23/dd/240c844dc62fa7784e0fbef0b911909ad18433fc99cbd31f92711fe5639c/graphatoms-3.0.0.tar.gz", hash = "sha256:365637e7f3b48b8e64786ea1d11507dde8fdde7aa3ca6d09f1326d1b44addcf0", size = 177778, upload-time = "2026-10-27T08:42:56.035Z" }
+sdist = { url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/64/df/fd341edf9b464bcb8064bfcb77a6ffae29e14bacffa15a3f61ea32d38317/graphatoms-3.1.0.tar.gz", hash = "sha256:cf3bfe23e1907e0f60282df052c0543b21e71e8b36eb8944d09f5164581f6d88", size = 174319, upload-time = "2026-11-03T02:40:51.563Z" }
 wheels = [
-    { url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/98/2f/e5fc5b58922d9840cb02d4223b1a41a15b3cab0ef352b6839b8d27457a80/graphatoms-3.0.0-py3-none-any.whl", hash = "sha256:1947293d18f46a1bb8f34874761a1335b0eda71e98cbaa73192071f30df8cf2d", size = 190858, upload-time = "2026-10-27T08:42:54.372Z" },
+    { url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/37/d2/a96bf975e92f1a9ed11d633deaf6d8e0f51777706ba0b3b544a41168c899/graphatoms-3.1.0-py3-none-any.whl", hash = "sha256:e4bd7d3ff9b99c50ddabad445f8af8c93e20bf85a27ef7edcdd239b19f973492", size = 185771, upload-time = "2026-11-03T02:40:49.967Z" },
 ]
 
 [[package]]

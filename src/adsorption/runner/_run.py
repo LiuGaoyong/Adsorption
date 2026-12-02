@@ -468,6 +468,9 @@ def _build_sampling(protocol: Mapping[str, Any]) -> Sampling:
         d_max_radius_scale=float(protocol.get("d_max_radius_scale", 0.0)),
         d_contact_scale=float(protocol.get("d_contact_scale", 1.0)),
         hemisphere=bool(protocol.get("hemisphere", False)),
+        d_mode=str(protocol.get("d_mode", "array")),  # type: ignore[arg-type]
+        d_floor=float(protocol.get("d_floor", 0.5)),
+        d_pad=float(protocol.get("d_pad", 3.0)),
         orientation_kind=protocol.get("orientation_kind", "auto"),
         grid=grid,
     )

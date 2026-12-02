@@ -43,17 +43,27 @@ from adsorption.generate.adsorbate import (
 from adsorption.generate.orientation import OrientationShape
 from adsorption.generate.sampling import (
     DEFAULT_D_CONTACT_SCALE,
+    DEFAULT_D_FLOOR,
     DEFAULT_D_MAX,
     DEFAULT_D_MAX_RADIUS_SCALE,
     DEFAULT_D_MIN,
     DEFAULT_D_MIN_RADIUS_SCALE,
+    DEFAULT_D_MODE,
+    DEFAULT_D_PAD,
     DEFAULT_HEMISPHERE,
     DEFAULT_N_D,
     DEFAULT_N_OA,
     DEFAULT_N_ROT,
     BoundAdsorbate,
+    DistanceMode,
     Sampling,
 )
+from adsorption.geometry.contact import (
+    adaptive_contact,
+    adaptive_environment,
+    pair_floor,
+)
+from adsorption.geometry.distance import distance_array
 from adsorption.geometry.placement import Anchor, ResolvedAnchor
 from adsorption.geometry.rotation import apply_quaternion
 from adsorption.geometry.rotations import RotationSet
@@ -61,6 +71,9 @@ from adsorption.geometry.site import SiteGeometry
 from adsorption.geometry.sites import ExplicitSites, ResolvedSites, SiteSource
 
 __all__ = ["AdsorptionConfigurationGenerator"]
+
+_ADAPTIVE_MARGIN = 1e-6
+"""Margin added to ``d*`` so that round-off cannot fail the floor test."""
 
 
 def _is_default_anchor(anchor: Anchor | ResolvedAnchor) -> bool:
@@ -102,6 +115,9 @@ class AdsorptionConfigurationGenerator(
         d_max_radius_scale: float = DEFAULT_D_MAX_RADIUS_SCALE,
         d_contact_scale: float = DEFAULT_D_CONTACT_SCALE,
         hemisphere: bool = DEFAULT_HEMISPHERE,
+        d_mode: DistanceMode = DEFAULT_D_MODE,
+        d_floor: float = DEFAULT_D_FLOOR,
+        d_pad: float = DEFAULT_D_PAD,
         distances: np.ndarray | Sequence[float] | None = None,
         anchor: Anchor | ResolvedAnchor = "com",
         orientation: RotationSet | None = None,
@@ -134,6 +150,12 @@ class AdsorptionConfigurationGenerator(
                 that defines the contact distance.
             hemisphere: Whether to keep only the approach directions on the
                 outward side of each site.
+            d_mode: ``"array"`` for one distance array per site and
+                adsorbate, ``"adaptive"`` for one per direction and
+                orientation that starts at the smallest overlap-free distance.
+            d_floor: Smallest lower end point of the adaptive array.
+            d_pad: Distance added to ``rho_c`` for the adaptive upper end
+                point.
             distances: Explicit anchor-distance array; overrides ``n_d``,
                 ``d_min``, ``d_max`` and both radius coefficients.
             anchor: The anchor declaration used when ``adsorbate`` is a bare
@@ -182,6 +204,9 @@ class AdsorptionConfigurationGenerator(
                 d_max_radius_scale=d_max_radius_scale,
                 d_contact_scale=d_contact_scale,
                 hemisphere=hemisphere,
+                d_mode=d_mode,
+                d_floor=d_floor,
+                d_pad=d_pad,
                 distances=distances,
                 orientation=orientation,
                 orientation_kind=orientation_kind,
@@ -217,6 +242,12 @@ class AdsorptionConfigurationGenerator(
         # and the body-frame coordinates rotated by orientation ``j``.
         self._templates: dict[int, Atoms] = {}
         self._rotated: dict[tuple[int, int], np.ndarray] = {}
+        # Adaptive mode: the substrate images near each site and the lower
+        # end points of every direction at orientation ``j``.
+        self._environments: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._adaptive_low: dict[
+            tuple[int, int], tuple[np.ndarray, float, np.ndarray]
+        ] = {}
 
     def _template(self, position: int) -> Atoms:
         """Return the cached substrate-plus-adsorbate template."""
@@ -245,6 +276,101 @@ class AdsorptionConfigurationGenerator(
             rotated = apply_quaternion(quaternion, relative)
             self._rotated[key] = rotated
         return rotated
+
+    def _environment(self, position: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return the substrate images that can constrain a component.
+
+        An image farther from the site centre than
+        ``d_hi + max |u_b| + max f_ab`` cannot come within its floor of any
+        adsorbate atom at a distance up to ``d_hi``.
+        """
+        cached = self._environments.get(position)
+        if cached is None:
+            component = self._components[position]
+            bound: BoundAdsorbate = component.adsorbate
+            body = (
+                np.asarray(bound.rigid.atoms.positions, dtype=float)
+                - bound.rigid.anchor.position
+            )
+            largest_floor = max(
+                pair_floor(int(a), int(b), scale=bound.d_contact_scale)
+                for a in np.unique(self.substrate.numbers)
+                for b in np.unique(bound.rigid.atoms.numbers)
+            )
+            reach = (
+                float(bound.d_hi)  # type: ignore[arg-type]
+                + float(np.linalg.norm(body, axis=1).max())
+                + largest_floor
+            )
+            cached = adaptive_environment(
+                self.substrate.positions,
+                self.substrate.numbers,
+                np.asarray(component.site.center, dtype=float),
+                reach,
+                cell=self.substrate.cell.array,
+                pbc=self.substrate.pbc,
+            )
+            self._environments[position] = cached
+        return cached
+
+    def _adaptive_ends(
+        self,
+        position: int,
+        directions: np.ndarray,
+        body: np.ndarray,
+    ) -> tuple[np.ndarray, float, np.ndarray]:
+        """Return the adaptive end points of the given directions.
+
+        Args:
+            position: Position of the component.
+            directions: Unit approach directions, shape ``(n, 3)``.
+            body: Rotated anchor-relative adsorbate vectors.
+
+        Returns:
+            tuple[np.ndarray, float, np.ndarray]: Lower end points, the upper
+            end point and the blocked mask (see
+            :func:`adsorption.geometry.adaptive_bounds`).
+        """
+        bound: BoundAdsorbate = self._components[position].adsorbate
+        offsets, numbers = self._environment(position)
+        d_star = adaptive_contact(
+            offsets,
+            numbers,
+            directions,
+            body,
+            bound.rigid.atoms.numbers,
+            scale=bound.d_contact_scale,
+        )
+        low = np.maximum(d_star + _ADAPTIVE_MARGIN, float(bound.d_floor))
+        high = float(bound.d_hi)  # type: ignore[arg-type]
+        return low, high, low > high
+
+    def _adaptive_row(
+        self,
+        position: int,
+        j: int,
+    ) -> tuple[np.ndarray, float, np.ndarray]:
+        """Return the adaptive end points of all directions at orientation j."""
+        key = (position, int(j))
+        cached = self._adaptive_low.get(key)
+        if cached is None:
+            bound: BoundAdsorbate = self._components[position].adsorbate
+            cached = self._adaptive_ends(
+                position, bound.directions, self._rotated_body(position, j)
+            )
+            self._adaptive_low[key] = cached
+        return cached
+
+    @staticmethod
+    def _adaptive_distance(low: float, high: float, n_d: int, k: int) -> float:
+        """Return distance ``k`` of the array from ``low`` to ``high``.
+
+        A blocked combination (``low > high``) keeps ``low`` for every ``k``,
+        so the label and the serial number stay defined.
+        """
+        if low >= high:
+            return float(low)
+        return float(distance_array(low, high, n=int(n_d))[int(k) - 1])
 
     @staticmethod
     def _resolve_inputs(
@@ -329,7 +455,19 @@ class AdsorptionConfigurationGenerator(
         component = self._components[position]
         bound: BoundAdsorbate = component.adsorbate
         direction = np.asarray(bound.directions[i - 1], dtype=float)
-        distance = float(bound.distances[k - 1])
+        adaptive: dict[str, Any] = {}
+        if bound.adaptive:
+            lows, high, blocked = self._adaptive_row(position, j)
+            low = float(lows[i - 1])
+            distance = self._adaptive_distance(low, high, component.n_d, k)
+            adaptive = {
+                "d_mode": "adaptive",
+                "d_lo": low,
+                "d_hi": float(high),
+                "blocked": bool(blocked[i - 1]),
+            }
+        else:
+            distance = float(bound.distances[k - 1])
         target = np.asarray(component.site.center, dtype=float) + (
             distance * direction
         )
@@ -356,6 +494,7 @@ class AdsorptionConfigurationGenerator(
             "n_oa": int(component.n_oa),
             "n_rot": int(component.n_rot),
             "n_d": int(component.n_d),
+            **adaptive,
         }
         return Trial(
             atoms=structure,

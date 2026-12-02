@@ -135,7 +135,12 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
 
         low = float(np.min(bound.distances))
         high = float(np.max(bound.distances))
-        distances = low + (high - low) * _uniform((*key, 2), count)
+        fractions = _uniform((*key, 2), count)
+        # The adaptive ends depend on the draw itself, so the fraction is kept
+        # and mapped onto [d_lo, d_hi] when the trial is built.
+        distances = (
+            fractions if bound.adaptive else low + (high - low) * fractions
+        )
 
         draws = (directions, quaternions, distances)
         self._draws[position] = draws
@@ -160,20 +165,33 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
         directions, quaternions, distances = self._component_draws(position)
         direction = directions[draw]
         quaternion = quaternions[draw]
-        distance = float(distances[draw])
 
         relative = (
             np.asarray(bound.rigid.atoms.positions, dtype=float)
             - bound.rigid.anchor.position
         )
+        body = apply_quaternion(quaternion, relative)
+        adaptive: dict[str, Any] = {}
+        if bound.adaptive:
+            lows, high, blocked = self._adaptive_ends(
+                position, direction[None, :], body
+            )
+            low = float(lows[0])
+            distance = low + max(high - low, 0.0) * float(distances[draw])
+            adaptive = {
+                "d_mode": "adaptive",
+                "d_lo": low,
+                "d_hi": float(high),
+                "blocked": bool(blocked[0]),
+            }
+        else:
+            distance = float(distances[draw])
         target = np.asarray(component.site.center, dtype=float) + (
             distance * direction
         )
         structure = self._template(position).copy()
         n_substrate = len(self.substrate)
-        structure.positions[n_substrate:] = target + apply_quaternion(
-            quaternion, relative
-        )
+        structure.positions[n_substrate:] = target + body
         meta: dict[str, Any] = {
             "kind": "adsorption",
             "sampling": "random",
@@ -191,6 +209,7 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
             "distance": distance,
             "n_substrate": int(n_substrate),
             "n_component": int(component.n_candidates),
+            **adaptive,
         }
         return Trial(
             atoms=structure,
@@ -214,6 +233,11 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
             "direction": "uniform unit vector"
             + (", outward hemisphere" if self.sampling.hemisphere else ""),
             "orientation": "Haar-uniform unit quaternion",
-            "distance": "uniform between the ends of the distance array",
+            "distance": (
+                "uniform between the adaptive ends of the drawn direction "
+                "and orientation"
+                if self.sampling.adaptive
+                else "uniform between the ends of the distance array"
+            ),
         }
         return signature

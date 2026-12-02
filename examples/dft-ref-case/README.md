@@ -101,5 +101,8 @@ because none of the papers prints coordinates.
 Ethanol on CaO(001) (10.1016/j.apsusc.2019.144254), ethylene on Pd(111) and
 propene on Pt(111) (di-sigma against pi), furfural on Pd, Cu and Pt(111),
 formic acid on anatase TiO2(101), and the alloy systems of the local library
-(CO on PdCu(111), water and methanol on PdZn, acetylene on Pd-Ag). Their
-sources were found but not checked in detail.
+(CO on PdCu(111), water and methanol on PdZn, acetylene on Pd-Ag). These
+were checked down to the source papers on 2026-11-26, together with a wider
+search for studies that publish DFT adsorption geometries; the result is in
+[`article-new/case_candidates.md`](../../article-new/case_candidates.md).
+None of the candidates named above shows evidence of published coordinates.

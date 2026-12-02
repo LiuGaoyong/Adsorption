@@ -60,6 +60,16 @@ protocol:
   # d_max_eff = d_max + d_max_radius_scale * R
   d_min_radius_scale: 0.0
   d_max_radius_scale: 0.0
+  # array:    one distance array per site and conformer (the bounds above).
+  # adaptive: one array per direction and orientation, n_d distances evenly
+  #           spaced from max(d*, d_floor) to rho_c + d_pad, where d* is the
+  #           smallest anchor distance at which no substrate-adsorbate pair is
+  #           below its floor and rho_c the largest distance of an adsorbate
+  #           atom from its centre of mass. d_min, d_max and the radius
+  #           scales are then unused.
+  d_mode: array
+  d_floor: 0.5
+  d_pad: 3.0
   anchor: com
   orientation_kind: auto
   scale: null

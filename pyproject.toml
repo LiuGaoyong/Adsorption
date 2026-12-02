@@ -9,7 +9,7 @@ Issues = "https://github.com/LiuGaoyong/Adsorption/issues/"
 
 [project]
 name = "adsorption"
-version = "0.3.0"
+version = "0.3.1"
 readme = "README.md"
 description = "Adsorption Based on ASE."
 keywords = ["chemistry", "adsorption"]
@@ -31,7 +31,7 @@ dependencies = [
     "scipy",
     "scikit-learn",
     "typing-extensions",
-    "graphatoms>=3.0",
+    "graphatoms>=3.1",
     "rdkit>=2025",
     'hydra-core',
     "pyyaml>=6",
@@ -55,7 +55,7 @@ dev = [
     "jupyterlab",
     "matplotlib>=3.8",
     "nequip>=0.17.0",
-    "ray>=2.50"
+    "ray>=2.50",
 ]
 
 # uv config
@@ -116,7 +116,7 @@ numpy = ">=0.0"
 scipy = ">=0.0"
 scikit-learn = ">=0.0"
 typing-extensions = ">=0.0"
-graphatoms = ">=3.0"
+graphatoms = ">=3.1"
 rdkit = ">=2025"
 pyyaml = ">=6"
 ruff = ">=0.11"
