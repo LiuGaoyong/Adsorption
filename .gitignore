@@ -211,7 +211,7 @@ __marimo__/
 # Campaign output
 runs/
 
-# Hydra runtime
+# Hydra runtime (any depth; the example folders rely on this rule)
 .hydra/
 
 # Generated example configurations (rendered by examples/build_cases.py)
@@ -230,5 +230,28 @@ examples/dft-ref-case/calib-logs/
 examples/dft-ref-case/calib-*.json
 examples/dft-ref-case/calib-*.out
 examples/dft-ref-case/calib-*.err
-examples/dft-ref-case/*/analysis/
 examples/dft-ref-case/*/relax-*.out
+# Written by examples/dft-ref-case/build_refs.py build (only the seven case
+# folders; benchmark/relax.yaml and examples/relax.yaml are hand-written).
+# The copies already in git stay tracked; these rules only keep new ones out.
+examples/dft-ref-case/CaO001__HCOOH/relax.sbatch
+examples/dft-ref-case/CaO001__HCOOH/recall.sh
+examples/dft-ref-case/CaO001__HCOOH/relax.yaml
+examples/dft-ref-case/CaO001__ethyl-formate/relax.sbatch
+examples/dft-ref-case/CaO001__ethyl-formate/recall.sh
+examples/dft-ref-case/CaO001__ethyl-formate/relax.yaml
+examples/dft-ref-case/Cu111__C6H6/relax.sbatch
+examples/dft-ref-case/Cu111__C6H6/recall.sh
+examples/dft-ref-case/Cu111__C6H6/relax.yaml
+examples/dft-ref-case/Cu211__CO/relax.sbatch
+examples/dft-ref-case/Cu211__CO/recall.sh
+examples/dft-ref-case/Cu211__CO/relax.yaml
+examples/dft-ref-case/Pd111__1-hexene/relax.sbatch
+examples/dft-ref-case/Pd111__1-hexene/recall.sh
+examples/dft-ref-case/Pd111__1-hexene/relax.yaml
+examples/dft-ref-case/Pd111__C6H6/relax.sbatch
+examples/dft-ref-case/Pd111__C6H6/recall.sh
+examples/dft-ref-case/Pd111__C6H6/relax.yaml
+examples/dft-ref-case/Pt111__C6H6/relax.sbatch
+examples/dft-ref-case/Pt111__C6H6/recall.sh
+examples/dft-ref-case/Pt111__C6H6/relax.yaml

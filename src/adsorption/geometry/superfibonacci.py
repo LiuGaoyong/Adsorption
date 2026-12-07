@@ -34,8 +34,8 @@ from __future__ import annotations
 import numpy as np
 
 from adsorption.geometry._quat import standardize_quaternion
-from adsorption.geometry.rotation import apply_quaternion, unit_vector
-from adsorption.geometry.rotations import RotationSet
+from adsorption.geometry.quaternion import apply_quaternion, unit_vector
+from adsorption.geometry.rotation_sets import RotationSet
 
 __all__ = ["SuperFibonacciSO3"]
 

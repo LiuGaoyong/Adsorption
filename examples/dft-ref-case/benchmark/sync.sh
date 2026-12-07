@@ -33,6 +33,7 @@ case "${1:-}" in
                 [ -f "$ROOT/$CASE/$f" ] && echo "$CASE/$f"
             done
             echo "$CASE/runs/$RUNG/results/accepted.xyz"
+            echo "cluster.env"   # sourced by bench.sbatch
             for f in "$HERE"/*; do
                 case "$(basename "$f")" in
                     results*|__pycache__|bench-*.out|bench-*.err) ;;

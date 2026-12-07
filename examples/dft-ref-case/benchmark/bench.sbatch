@@ -22,18 +22,15 @@
 #   FORCE=1 sbatch bench.sbatch                  # redo finished configurations
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"
-export LANG=C LC_ALL=C PYTHONUNBUFFERED=1
-export PATH="$HOME/.pixi/envs/graphatoms/bin:$HOME/.pixi/bin:$PATH"
-# The checkout synced by sync.sh shadows the installed package when present,
-# so a change to the engines can be measured without reinstalling.
-ADS_SRC="${ADS_SRC:-$HOME/Adsorption/src}"
-[ -d "$ADS_SRC/adsorption" ] && export PYTHONPATH="$ADS_SRC${PYTHONPATH:+:$PYTHONPATH}"
-export MPLCONFIGDIR="$HOME/.cache/matplotlib"   # persistent: the font cache is built once
-mkdir -p "$MPLCONFIGDIR"
+# PATH, MPLCONFIGDIR, NODE_CPUS and PYTHONPATH: ../cluster.env. The checkout
+# synced by sync.sh shadows the installed package when present, so a change
+# to the engines can be measured without reinstalling. The #SBATCH lines
+# above are kept in sync with cluster.env by hand.
+source ../cluster.env
 
 XYZ="${XYZ:-../Cu211__CO/runs/deterministic/g10000/results/accepted.xyz}"
 MATRIX="${MATRIX:-ray:1 joblib:1 ray:2 joblib:2 ray:4 joblib:4 ray:8 joblib:8 ray:16 joblib:16}"
-CPUS="${CPUS:-${SLURM_CPUS_PER_TASK:-128}}"
+CPUS="${CPUS:-$NODE_CPUS}"
 RESULTS="${RESULTS:-results}"
 STOP="${STOP:-}"            # relax only the first STOP frames (smoke test)
 FORCE="${FORCE:-0}"

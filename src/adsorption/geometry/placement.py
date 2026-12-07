@@ -9,7 +9,7 @@ from typing import Literal
 import numpy as np
 from ase import Atoms
 
-from adsorption.geometry.rotation import apply_quaternion
+from adsorption.geometry.quaternion import apply_quaternion
 
 __all__ = ["Anchor", "ResolvedAnchor", "place", "resolve_anchor"]
 

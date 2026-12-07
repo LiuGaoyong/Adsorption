@@ -6,7 +6,7 @@ of a published configuration. No calculator is involved.
 
 import numpy as np
 import pytest
-from adsorption._helpers import slab_with_co
+from helpers import slab_with_co
 
 from adsorption.analysis import (
     LabelThresholds,

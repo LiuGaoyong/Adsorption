@@ -65,10 +65,14 @@ from adsorption.geometry.contact import (
 )
 from adsorption.geometry.distance import distance_array
 from adsorption.geometry.placement import Anchor, ResolvedAnchor
-from adsorption.geometry.rotation import apply_quaternion
-from adsorption.geometry.rotations import RotationSet
+from adsorption.geometry.quaternion import apply_quaternion
+from adsorption.geometry.rotation_sets import RotationSet
 from adsorption.geometry.site import SiteGeometry
-from adsorption.geometry.sites import ExplicitSites, ResolvedSites, SiteSource
+from adsorption.geometry.site_sources import (
+    ExplicitSites,
+    ResolvedSites,
+    SiteSource,
+)
 
 __all__ = ["AdsorptionConfigurationGenerator"]
 

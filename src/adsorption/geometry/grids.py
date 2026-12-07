@@ -12,7 +12,7 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 
-from adsorption.geometry.rotation import unit_vector
+from adsorption.geometry.quaternion import unit_vector
 
 __all__ = [
     "DirectionGrid",

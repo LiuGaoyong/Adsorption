@@ -169,7 +169,7 @@ def test_shortest_arc_quaternion() -> None:
 def test_shortest_arc_set_matches_the_scalar_construction() -> None:
     """The vectorised set equals scipy's per-direction shortest arc."""
     from adsorption.geometry._quat import standardize_quaternion
-    from adsorption.geometry.rotations import _shortest_arc_quaternions
+    from adsorption.geometry.rotation_sets import _shortest_arc_quaternions
 
     rng = np.random.default_rng(1)
     axis = unit_vector(rng.normal(size=3))

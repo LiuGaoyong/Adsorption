@@ -53,7 +53,7 @@ from adsorption.geometry.placement import (
     place,
     resolve_anchor,
 )
-from adsorption.geometry.rotation import (
+from adsorption.geometry.quaternion import (
     apply_quaternion,
     axis_angle_quaternion,
     quaternion_from_scipy,
@@ -61,7 +61,7 @@ from adsorption.geometry.rotation import (
     shortest_arc_quaternion,
     unit_vector,
 )
-from adsorption.geometry.rotations import (
+from adsorption.geometry.rotation_sets import (
     DirectionRollSet,
     FixedRotation,
     RotationSet,
@@ -70,7 +70,7 @@ from adsorption.geometry.rotations import (
 from adsorption.geometry.shell import first_neighbor_shell, mean_mic
 from adsorption.geometry.superfibonacci import SuperFibonacciSO3
 from adsorption.geometry.site import SiteGeometry, build_site
-from adsorption.geometry.sites import (
+from adsorption.geometry.site_sources import (
     AutoSites,
     ExplicitSites,
     GraphAtomsSites,

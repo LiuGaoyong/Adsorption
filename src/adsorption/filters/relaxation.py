@@ -243,10 +243,29 @@ class EnergyFilter(AdsorptionConfigurationFilterABC):
         be counted as binding. A tier that keeps the substrate fixed (and the
         single-point tier) uses the energy of the substrate as supplied.
         """
+        # Every candidate of a campaign shares one substrate, so the energy is
+        # memoised on the raw substrate bytes before any fragment is built.
+        n_substrate = trial.natoms_substrate
+        atoms = trial.atoms
+        relaxed = not getattr(self, "fix_substrate", True)
+        key = (
+            relaxed,
+            np.ascontiguousarray(atoms.numbers[:n_substrate]).tobytes(),
+            np.ascontiguousarray(atoms.positions[:n_substrate]).tobytes(),
+            np.asarray(atoms.cell.array, dtype=np.float64).tobytes(),
+            np.asarray(atoms.pbc, dtype=np.uint8).tobytes(),
+        )
+        cache = self.__dict__.setdefault("_substrate_cache", {})
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
         substrate, _ = self._fragments(trial)
-        if getattr(self, "fix_substrate", True):
-            return self._isolated_energy(substrate)
-        return self._relax_isolated(substrate)
+        if relaxed:
+            energy = self._relax_isolated(substrate)
+        else:
+            energy = self._isolated_energy(substrate)
+        cache[key] = energy
+        return energy
 
     def _adsorbate_energy(self, trial: Trial) -> float:
         """Return the isolated adsorbate energy under the reference policy."""

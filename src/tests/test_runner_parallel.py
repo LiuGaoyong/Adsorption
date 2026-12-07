@@ -27,7 +27,7 @@ from adsorption.runner._run import (
 )
 
 
-from adsorption._helpers import CountingGenerator
+from helpers import CountingGenerator
 
 class _Even(AdsorptionConfigurationFilterABC):
     """Accept even candidate indices."""
@@ -368,7 +368,7 @@ def test_build_cases_renders_from_the_manifest_alone(tmp_path: Path) -> None:
 def test_storage_policy_accepted_only_and_adsorbate(tmp_path: Path) -> None:
     """The record and structure policies shrink both sidecars."""
     cfg = _config()
-    cfg["filters"] = [{"_target_": "adsorption._helpers.EvenFilter"}]
+    cfg["filters"] = [{"_target_": "helpers.EvenFilter"}]
     cfg["storage"] = {
         "records": "accepted",
         "compression": "gzip",

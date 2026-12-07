@@ -14,7 +14,7 @@ from adsorption.generate._component import _Component
 from adsorption.generate.sampling import BoundAdsorbate, Sampling
 
 if TYPE_CHECKING:
-    from adsorption.geometry.sites import ResolvedSites
+    from adsorption.geometry.site_sources import ResolvedSites
 
 __all__ = ["_SiteAxis_And_AdsorbateAxis_Mixin"]
 

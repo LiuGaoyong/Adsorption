@@ -30,9 +30,7 @@ reserves ``cpus_per_actor`` CPUs, which is also its Torch thread budget.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
-import os
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -44,6 +42,12 @@ from ase import Atoms
 from ase.constraints import FixAtoms
 from ase.io import read, write
 
+from adsorption._engines import (
+    limit_threads,
+    ray_available,
+    resolve_engine,
+    start_ray,
+)
 from adsorption.relax.calculators import build_calculator, calculator_signature
 from adsorption.analysis.labels import LabelThresholds, label_structure
 from adsorption.analysis.recall import ENERGY_KEY
@@ -239,11 +243,11 @@ def _lj_calculator() -> Any:
     """Return the process-local universal Lennard-Jones calculator."""
     global _LJ_CALCULATOR  # noqa: PLW0603 - one calculator per process
     if _LJ_CALCULATOR is None:
-        from arrayff.potentials.pairwise.calculator import (  # noqa: PLC0415
-            LJCalculator,
+        from arrayff.interfaces.ase import (  # noqa: PLC0415
+            ArrayFFCalculator,
         )
 
-        _LJ_CALCULATOR = LJCalculator()
+        _LJ_CALCULATOR = ArrayFFCalculator("lj")
     return _LJ_CALCULATOR
 
 
@@ -402,15 +406,7 @@ def _set_threads(threads: int) -> None:
     Args:
         threads: The thread budget; ``0`` leaves the defaults untouched.
     """
-    if int(threads) < 1:
-        return
-    for name in _THREAD_ENV:
-        os.environ[name] = str(int(threads))
-    try:
-        import torch  # noqa: PLC0415 - optional dependency
-    except ImportError:
-        return
-    torch.set_num_threads(int(threads))
+    limit_threads(threads, _THREAD_ENV)
 
 
 def _relax_frame(
@@ -517,7 +513,7 @@ class _RelaxActor:
 
 def _ray_available() -> bool:
     """Return whether the optional Ray dependency can be imported."""
-    return importlib.util.find_spec("ray") is not None
+    return ray_available()
 
 
 def _resolve_engine(requested: str, workers: int) -> str:
@@ -536,23 +532,19 @@ def _resolve_engine(requested: str, workers: int) -> str:
         ValueError: If the engine name is unknown.
         ImportError: If Ray is requested but not installed.
     """
-    mode = str(requested).strip().lower()
-    if mode not in ENGINES:
-        raise ValueError(
-            f"Unknown engine: {requested!r}; expected one of {ENGINES}."
-        )
-    if mode == "ray":
-        if not _ray_available():
-            raise ImportError(
-                "engine='ray' needs the optional ray dependency; install it "
-                "with `pip install 'adsorption[ray]'`."
-            )
-        return "ray"
-    if mode == "serial" or int(workers) == 1:
-        return "serial"
-    if mode == "auto":
-        return "ray" if _ray_available() else "joblib"
-    return "joblib"
+    return resolve_engine(
+        requested,
+        workers,
+        engines=ENGINES,
+        unknown_message=(
+            "Unknown engine: {requested}; expected one of {engines}."
+        ),
+        ray_message=(
+            "engine='ray' needs the optional ray dependency; install it "
+            "with `pip install 'adsorption[ray]'`."
+        ),
+        is_ray_available=lambda: _ray_available(),
+    )
 
 
 def _iter_joblib(
@@ -615,14 +607,7 @@ def _iter_ray(
     actors: list[Any] = []
     try:
         if started_here:
-            if address:
-                ray.init(address=str(address), ignore_reinit_error=True)
-            else:
-                ray.init(
-                    num_cpus=max(1, int(workers)) * cpus,
-                    ignore_reinit_error=True,
-                    include_dashboard=False,
-                )
+            start_ray(ray, address, max(1, int(workers)) * cpus)
         total = int(ray.cluster_resources().get("CPU", 0.0))
         if total < cpus:
             cpus = max(1, total)

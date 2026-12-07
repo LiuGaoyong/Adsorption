@@ -12,9 +12,20 @@ from pathlib import Path
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
-from adsorption.runner._run import RunSummary, load_config, run_config
+from adsorption.runner._run import (
+    RunSummary,
+    build_generator,
+    load_config,
+    run_config,
+)
 
-__all__ = ["RunSummary", "load_config", "run", "run_config"]
+__all__ = [
+    "RunSummary",
+    "build_generator",
+    "load_config",
+    "run",
+    "run_config",
+]
 
 
 @hydra.main(

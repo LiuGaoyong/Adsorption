@@ -27,6 +27,8 @@ from arrayff.neighbors import neighbor_list
 from ase import Atoms
 from graphatoms.utils.bytestool import hash_string
 
+from adsorption.base._fastkey import pair_rows, supports
+
 __all__ = [
     "AdsorptionConfigurationFilterABC",
     "AdsorptionConfigurationGeneratorABC",
@@ -42,6 +44,7 @@ def canonical_key(
     cutoff: float = 5.0,
     *,
     resolution: float = 0.01,
+    n_substrate: int | None = None,
 ) -> str:
     """Return the bond-list hash of one structure.
 
@@ -68,6 +71,10 @@ def canonical_key(
             placements of one rigid enumeration; a coarser value such as
             ``0.1`` groups relaxed structures that converged to one basin
             with slightly different residual coordinates.
+        n_substrate: Number of leading substrate atoms, when known. The
+            substrate rows are then taken from a per-substrate cache and only
+            the rows involving the adsorbate are computed; the key is
+            byte-identical to the one without it.
 
     Returns:
         str: The 32-character hash of the bond list.
@@ -77,10 +84,15 @@ def canonical_key(
     """
     if not np.isfinite(resolution) or resolution <= 0.0:
         raise ValueError(f"resolution must be positive, got {resolution}.")
-    i, j, distance = neighbor_list("ijd", atoms, cutoff=cutoff)
-    numbers = np.asarray(atoms.numbers, dtype=np.int64)
-    z_i = numbers[np.asarray(i, dtype=int)]
-    z_j = numbers[np.asarray(j, dtype=int)]
+    if n_substrate is not None and 0 < n_substrate < len(atoms) and supports(
+        atoms
+    ):
+        z_i, z_j, distance = pair_rows(atoms, float(cutoff), int(n_substrate))
+    else:
+        i, j, distance = neighbor_list("ijd", atoms, cutoff=cutoff)
+        numbers = np.asarray(atoms.numbers, dtype=np.int64)
+        z_i = numbers[np.asarray(i, dtype=int)]
+        z_j = numbers[np.asarray(j, dtype=int)]
     int_d = np.rint(np.asarray(distance, dtype=float) / resolution).astype(
         np.int64
     )
@@ -209,7 +221,19 @@ class Trial:
         Returns:
             str: The 32-character hash of the bond list.
         """
-        return canonical_key(self.atoms, cutoff=cutoff, resolution=resolution)
+        return canonical_key(
+            self.atoms,
+            cutoff=cutoff,
+            resolution=resolution,
+            n_substrate=self._substrate_size_or_none(),
+        )
+
+    def _substrate_size_or_none(self) -> int | None:
+        """Return the recorded substrate size, or ``None`` when absent."""
+        value = self.meta.get("n_substrate")
+        if isinstance(value, int) and 0 < value < len(self.atoms):
+            return value
+        return None
 
 
 @dataclass(frozen=True)

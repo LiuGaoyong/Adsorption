@@ -32,7 +32,7 @@ case "${1:-}" in
         list="$(mktemp)"
         trap 'rm -f "$list"' EXIT
         {
-            for f in README.md placements.txt build_refs.py; do
+            for f in README.md placements.txt build_refs.py cluster.env; do
                 [ -f "$HERE/$f" ] && echo "$f"
             done
             for case in $CASES; do

@@ -28,14 +28,59 @@ directly in a pipeline, a stage deduplicates every trial it evaluates.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, MutableMapping
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
 
+from adsorption._bliss import BondRule, fast_bliss_key
 from adsorption.base import Trial, Verdict, canonical_key
 
-__all__ = ["BasinDeduplicator", "TrialDeduplicator"]
+__all__ = ["BasinDeduplicator", "TrialDeduplicator", "bliss_key"]
+
+
+def bliss_key(
+    atoms: Atoms,
+    *,
+    resolution: float = 0.1,
+    n_substrate: int | None = None,
+    bonds: BondRule | Mapping[str, Any] | None = None,
+) -> str:
+    """Return the graphatoms bliss key decorated with the bond lengths.
+
+    The chemical-bond graph is perceived by graphatoms, labelled canonically
+    with bliss (igraph) over the atomic-number and coordination colours, and
+    hashed together with the per-atom multiset of bond lengths rounded to
+    ``round(-log10(resolution))`` decimals.
+
+    Args:
+        atoms: The structure.
+        resolution: Bond-length resolution in Angstrom; only its decimal
+            order is used (``0.1`` -> 1 decimal, ``0.01`` -> 2 decimals).
+        n_substrate: Number of leading substrate atoms. Pass it only when
+            the substrate is the same rigid block in many structures (placed
+            trials); its bonds are then cached. The key does not change.
+        bonds: How bonds are perceived, as graphatoms' ``parse_bonds``:
+            ``None`` (raw covalent-radius rule), ``{"method": "raw", "cfg":
+            {"plus_factor": ..., "multiply_factor": ...}}`` or
+            ``{"method": "pymatgen", "cfg": {"_target_":
+            "pymatgen.analysis.local_env.JmolNN", ...}}``.
+
+    Returns:
+        str: The key.
+
+    Raises:
+        RuntimeError: From graphatoms when a periodic cell is so small that an
+            atom bonds to its own image (e.g. a one-atom bulk cell); use the
+            ``"bondlist"`` method for such cells. Also when the pymatgen
+            strategy does not support the periodicity of the structure.
+    """
+    if not np.isfinite(resolution) or resolution <= 0.0:
+        raise ValueError(f"resolution must be positive, got {resolution}.")
+    digits = max(0, int(round(-np.log10(resolution))))
+    # Same key as graphatoms' System.from_ase(...).get_canonical_key("bliss",
+    # distance_digits=digits), computed on plain arrays (see _bliss.py).
+    return fast_bliss_key(atoms, digits, n_substrate=n_substrate, bonds=bonds)
 
 
 class TrialDeduplicator:
@@ -187,6 +232,8 @@ class BasinDeduplicator:
         cutoff: float = 5.0,
         resolution: float = 0.1,
         e_tol: float = 0.01,
+        method: Literal["bondlist", "bliss"] = "bondlist",
+        bonds: BondRule | Mapping[str, Any] | None = None,
     ) -> None:
         """Store the key parameters and an empty basin table.
 
@@ -195,11 +242,30 @@ class BasinDeduplicator:
             resolution: Distance bin width in Angstrom of the coarse key.
             e_tol: Energy tolerance in eV; two keys that agree but whose
                 energies differ by more are kept as distinct basins.
+            method: ``"bondlist"`` hashes every pair within ``cutoff``
+                (:func:`adsorption.base.canonical_key`). ``"bliss"`` uses the
+                graphatoms canonical labelling of the chemical-bond graph
+                plus its bond-length signature, rounded to
+                ``round(-log10(resolution))`` decimals; it ignores
+                ``cutoff`` and merges structures with the same bonding
+                pattern and bond lengths, so it is coarser than the bond list.
+            bonds: Bond perception of the ``"bliss"`` method, as
+                graphatoms' ``parse_bonds`` (see :func:`bliss_key`);
+                ``None`` is the raw covalent-radius rule.
 
         Raises:
             ValueError: If a parameter is not a positive finite number
-                (``e_tol`` may be zero).
+                (``e_tol`` may be zero), ``method`` is unknown, or ``bonds``
+                is given with ``method="bondlist"``.
         """
+        if method not in ("bondlist", "bliss"):
+            raise ValueError(
+                f"method must be 'bondlist' or 'bliss', got {method!r}."
+            )
+        if bonds is not None and method != "bliss":
+            raise ValueError("bonds only applies to method='bliss'.")
+        self.method = method
+        self.bonds = BondRule.from_config(bonds)
         if not np.isfinite(cutoff) or cutoff <= 0.0:
             raise ValueError(f"cutoff must be positive, got {cutoff}.")
         if not np.isfinite(resolution) or resolution <= 0.0:
@@ -240,8 +306,24 @@ class BasinDeduplicator:
         return atoms, (None if energy is None else float(energy))
 
     def basin_key(self, trial: Trial) -> str:
-        """Return the coarse bond-list hash of the relaxed structure."""
+        """Return the coarse key of the relaxed structure."""
         atoms, _ = self.relaxed_structure(trial)
+        return self._key(atoms, trial)
+
+    def _key(self, atoms: Atoms, trial: Trial) -> str:
+        """Return the key of one structure under the configured method."""
+        if self.method == "bliss":
+            # The substrate cache is keyed on the exact substrate bytes, so a
+            # relaxed (moved) substrate simply misses it.
+            n_substrate = trial.meta.get("n_substrate")
+            if not isinstance(n_substrate, int):
+                n_substrate = None
+            return bliss_key(
+                atoms,
+                resolution=self.resolution,
+                n_substrate=n_substrate,
+                bonds=self.bonds,
+            )
         return canonical_key(
             atoms, cutoff=self.cutoff, resolution=self.resolution
         )
@@ -287,9 +369,7 @@ class BasinDeduplicator:
             energy when one is recorded.
         """
         atoms, energy = self.relaxed_structure(trial)
-        key = canonical_key(
-            atoms, cutoff=self.cutoff, resolution=self.resolution
-        )
+        key = self._key(atoms, trial)
         if self.is_duplicate(key, energy):
             self.n_duplicates += 1
             return Verdict(False, energy, "duplicate", None)
@@ -326,4 +406,10 @@ class BasinDeduplicator:
             "cutoff": self.cutoff,
             "resolution": self.resolution,
             "e_tol": self.e_tol,
+            "method": self.method,
+            **(
+                {"bonds": dict(self.bonds.config)}
+                if self.method == "bliss"
+                else {}
+            ),
         }

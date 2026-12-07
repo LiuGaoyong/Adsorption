@@ -86,8 +86,9 @@ manual starts and the small rungs first; every run resumes.
 `relax.yaml` frees the layers the paper frees and asks for the gas-phase and
 clean-slab references. `relax.sbatch` is written for SCNetHPC-HF (one
 exclusive 128-CPU node, the `graphatoms` pixi environment, Ray actors with
-four CPUs each; `CPUS_PER_ACTOR` and `ACTORS` override it): adapt the
-partition, the environment and the CPU count elsewhere. The engine and the
+four CPUs each; `CPUS_PER_ACTOR` and `ACTORS` override it). The environment
+and CPU settings live in [`cluster.env`](cluster.env); on another cluster edit
+it together with the `#SBATCH` lines it lists. The engine and the
 thread budget come from [`benchmark/`](benchmark/README.md), which measured
 Ray and joblib at one to sixteen threads per worker on one case.
 `recall.sh` names the runs `arm/rung@seed`,

@@ -10,7 +10,7 @@ from types import ModuleType
 
 import numpy as np
 import pytest
-from adsorption._helpers import slab_with_co
+from helpers import slab_with_co
 from ase.calculators.emt import EMT
 from ase.io import read, write
 

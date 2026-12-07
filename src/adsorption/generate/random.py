@@ -34,8 +34,8 @@ import numpy as np
 
 from adsorption.base import Trial
 from adsorption.generate.generator import AdsorptionConfigurationGenerator
-from adsorption.geometry.rotation import apply_quaternion
-from adsorption.geometry.rotations import FixedRotation
+from adsorption.geometry.quaternion import apply_quaternion
+from adsorption.geometry.rotation_sets import FixedRotation
 
 __all__ = ["RandomConfigurationGenerator"]
 

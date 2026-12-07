@@ -17,16 +17,19 @@ from typing import Any, Literal
 
 import numpy as np
 from arrayff.neighbors import distance_pairs
-from arrayff.potentials.pairwise.lj_kim import KIM_LJ_PARAMETERS
+from arrayff.models.pairwise.lj_kim import KIM_LJ_PARAMETERS
 
 from adsorption.base import (
     AdsorptionConfigurationFilterABC,
     Trial,
     Verdict,
 )
-from adsorption.geometry.mic import displacements_mic
+from adsorption.geometry.mic import displacements_mic, is_periodic
 
-__all__ = ["GeometryFilter"]
+__all__ = ["GeometryFilter", "cross_pairs"]
+
+_IMAGE_CACHE_LIMIT = 8
+"""Substrates whose image trees one filter keeps alive at a time."""
 
 _LJ_EQUILIBRIUM = 2.0 ** (1.0 / 6.0)
 
@@ -86,6 +89,97 @@ def _cross_pairs(
     distance = np.linalg.norm(vectors, axis=-1)
     left, right = np.nonzero(distance < cutoff)
     return left, right, distance[left, right]
+
+
+cross_pairs = _cross_pairs
+
+
+class _SubstrateImages:
+    """A neighbour tree over the periodic images of one rigid substrate.
+
+    The screening loop places thousands of adsorbates on the same substrate,
+    so the substrate side of the cross block is built once: its atoms are
+    wrapped into the cell, replicated over every lattice translation that can
+    bring an image within ``cutoff`` of a wrapped point, and stored in a
+    :class:`scipy.spatial.cKDTree`. A trial then only wraps its adsorbate and
+    queries the tree; the minimum over the images of a pair is its exact
+    minimum-image distance.
+    """
+
+    def __init__(
+        self,
+        substrate: np.ndarray,
+        cell: np.ndarray,
+        pbc: np.ndarray,
+        cutoff: float,
+    ) -> None:
+        from scipy.spatial import cKDTree  # noqa: PLC0415
+
+        self.cutoff = float(cutoff)
+        self.n = len(substrate)
+        self.periodic = is_periodic(cell, pbc)
+        if not self.periodic:
+            self.cell = None
+            self.axes = np.zeros(3, dtype=bool)
+            self.owner = np.arange(self.n)
+            self.tree = cKDTree(substrate)
+            return
+        self.cell = np.asarray(cell, dtype=float)
+        self.axes = np.ones(3, dtype=bool) if pbc is None else np.asarray(
+            pbc, dtype=bool
+        ) & self.cell.any(1)
+        wrapped = self.wrap(substrate)
+        # Interplanar spacing of each axis bounds the translations needed.
+        spacing = 1.0 / np.linalg.norm(np.linalg.inv(self.cell).T, axis=1)
+        reach = np.where(
+            self.axes, 1 + np.ceil(self.cutoff / spacing).astype(int), 0
+        )
+        grid = np.array(
+            np.meshgrid(*[np.arange(-r, r + 1) for r in reach], indexing="ij")
+        ).reshape(3, -1).T
+        shifts = grid @ self.cell
+        images = (wrapped[None, :, :] + shifts[:, None, :]).reshape(-1, 3)
+        self.owner = np.tile(np.arange(self.n), len(shifts))
+        self.tree = cKDTree(images)
+
+    def wrap(self, positions: np.ndarray) -> np.ndarray:
+        """Wrap positions into the cell along the periodic axes."""
+        if not self.periodic:
+            return positions
+        frac = np.linalg.solve(self.cell.T, positions.T).T
+        frac[:, self.axes] -= np.floor(frac[:, self.axes])
+        return frac @ self.cell
+
+    def query(
+        self, adsorbate: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return the cross pairs closer than the cutoff.
+
+        The pairs come sorted by substrate index, then adsorbate index, the
+        order :func:`_cross_pairs` reports them in.
+        """
+        points = self.wrap(np.asarray(adsorbate, dtype=float))
+        found = self.tree.query_ball_point(points, self.cutoff)
+        counts = np.fromiter(
+            (len(f) for f in found), dtype=int, count=len(found)
+        )
+        if counts.sum() == 0:
+            empty = np.zeros(0, dtype=int)
+            return empty, empty, np.zeros(0, dtype=float)
+        image = np.concatenate([np.asarray(f, dtype=int) for f in found])
+        right = np.repeat(np.arange(len(points)), counts)
+        left = self.owner[image]
+        distance = np.linalg.norm(
+            points[right] - self.tree.data[image], axis=1
+        )
+        # Keep the closest image of every (substrate, adsorbate) pair.
+        pair = left * len(points) + right
+        order = np.lexsort((distance, pair))
+        pair, distance = pair[order], distance[order]
+        first = np.ones(len(pair), dtype=bool)
+        first[1:] = pair[1:] != pair[:-1]
+        pair, distance = pair[first], distance[first]
+        return pair // len(points), pair % len(points), distance
 
 
 class GeometryFilter(AdsorptionConfigurationFilterABC):
@@ -323,6 +417,40 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
             self._r_cut_cache[key] = cutoff
         return cutoff
 
+    def _substrate_images(
+        self,
+        substrate: np.ndarray,
+        cell: np.ndarray,
+        pbc: np.ndarray,
+        cutoff: float,
+    ) -> _SubstrateImages:
+        """Return the cached image tree of one substrate.
+
+        The key is the exact bytes of the substrate positions, the cell, the
+        periodic mask and the cutoff, so a moved substrate (e.g. a relaxed
+        one) builds a new tree instead of reusing a stale one.
+        """
+        cache = self.__dict__.setdefault("_images_cache", {})
+        key = (
+            np.ascontiguousarray(substrate, dtype=float).tobytes(),
+            np.asarray(cell, dtype=float).tobytes(),
+            np.asarray(pbc, dtype=bool).tobytes(),
+            float(cutoff),
+        )
+        images = cache.get(key)
+        if images is None:
+            if len(cache) >= _IMAGE_CACHE_LIMIT:
+                cache.clear()
+            images = _SubstrateImages(substrate, cell, pbc, cutoff)
+            cache[key] = images
+        return images
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop the image trees before pickling (workers rebuild them)."""
+        state = dict(self.__dict__)
+        state.pop("_images_cache", None)
+        return state
+
     def _evaluate(self, trial: Trial) -> Verdict:
         """Return the minimum slack over the substrate-adsorbate pairs.
 
@@ -347,13 +475,10 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         cutoff = self._cross_cutoff(
             numbers[:n_substrate], numbers[n_substrate:]
         )
-        left, right, distance = _cross_pairs(
-            substrate,
-            adsorbate,
-            trial.atoms.cell.array,
-            trial.atoms.pbc,
-            cutoff,
+        images = self._substrate_images(
+            substrate, trial.atoms.cell.array, trial.atoms.pbc, cutoff
         )
+        left, right, distance = images.query(adsorbate)
         right = right + n_substrate
         if len(left) == 0:
             return Verdict(True, value=float("inf"), reason="ok")

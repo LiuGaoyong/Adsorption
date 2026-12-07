@@ -44,7 +44,7 @@ from adsorption.geometry.contact import (
 )
 from adsorption.geometry.distance import distance_array
 from adsorption.geometry.grids import DirectionGrid, FibonacciGrid
-from adsorption.geometry.rotations import RotationSet
+from adsorption.geometry.rotation_sets import RotationSet
 from adsorption.geometry.site import SiteGeometry
 
 if TYPE_CHECKING:

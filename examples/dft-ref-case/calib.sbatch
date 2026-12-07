@@ -11,16 +11,13 @@
 # every case, with the settings of the case. Submit from this directory.
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"
-export LANG=C LC_ALL=C PYTHONUNBUFFERED=1
-export PATH="$HOME/.pixi/envs/graphatoms/bin:$HOME/.pixi/bin:$PATH"
-export MPLCONFIGDIR="$HOME/.cache/matplotlib"
-ADS_SRC="${ADS_SRC:-$HOME/Adsorption/src}"
-[ -d "$ADS_SRC/adsorption" ] && export PYTHONPATH="$ADS_SRC${PYTHONPATH:+:$PYTHONPATH}"
-CPUS_PER_ACTOR="${CPUS_PER_ACTOR:-4}"
-ACTORS="${ACTORS:-$(( ${SLURM_CPUS_PER_TASK:-128} / CPUS_PER_ACTOR ))}"
+# PATH, PYTHONPATH, MPLCONFIGDIR, CPUS_PER_ACTOR, NODE_CPUS: cluster.env
+# (the #SBATCH lines above are kept in sync with it by hand).
+source ./cluster.env
+ACTORS="${ACTORS:-$(( NODE_CPUS / CPUS_PER_ACTOR ))}"
 echo "host=$(hostname) actors=$ACTORS cpus_per_actor=$CPUS_PER_ACTOR"
 export RAY_AUTH_MODE=disabled
-ray start --head --num-cpus="${SLURM_CPUS_PER_TASK:-128}" \
+ray start --head --num-cpus="$NODE_CPUS" \
     --include-dashboard=false --disable-usage-stats >/dev/null
 trap 'ray stop --force >/dev/null 2>&1' EXIT
 for case in */; do

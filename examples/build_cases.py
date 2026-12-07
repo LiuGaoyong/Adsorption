@@ -5,6 +5,12 @@ The manifest names every case directory, its extxyz substrate and its site
 selection; the template carries the shared protocol, filters and rotamer
 settings. The rendered files are generated artifacts (ignored by git), so
 editing the manifest or the template is enough to change every case.
+
+An overlay (``--overlay``, repeatable) is a partial template that lists only
+the keys it changes; it is deep-merged over the template before the case
+identity is applied. ``examples/density-tiers/run.tier*.yaml`` are overlays
+and carry ``_overlay_: true``: when such a file is given as the template
+itself, it is laid over ``<root>/run.template.yaml`` instead.
 """
 
 from __future__ import annotations
@@ -38,6 +44,47 @@ def deep_merge(
         else:
             merged[key] = value
     return merged
+
+
+OVERLAY_MARKER = "_overlay_"
+"""Top-level key that marks a partial template (an overlay)."""
+
+BASE_TEMPLATE = "run.template.yaml"
+"""Template of a family that an overlay given as the template is laid over."""
+
+
+def _load_mapping(path: Path) -> dict[str, Any]:
+    """Return the YAML mapping stored in ``path``.
+
+    Raises:
+        TypeError: If the file does not hold a mapping.
+    """
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError(f"{path}: expected a YAML mapping.")
+    return data
+
+
+def load_template(
+    template_path: Path,
+    overlay_paths: list[Path],
+    family: Path,
+) -> dict[str, Any]:
+    """Return the template with every overlay applied in order.
+
+    A template marked with ``_overlay_: true`` is itself an overlay of
+    ``<family>/run.template.yaml``; the marker key is never rendered.
+    """
+    template = _load_mapping(template_path)
+    if template.pop(OVERLAY_MARKER, False):
+        base = _load_mapping(family / BASE_TEMPLATE)
+        base.pop(OVERLAY_MARKER, None)
+        template = deep_merge(base, template)
+    for path in overlay_paths:
+        overlay = _load_mapping(path)
+        overlay.pop(OVERLAY_MARKER, None)
+        template = deep_merge(template, overlay)
+    return template
 
 
 def iter_cases(
@@ -114,6 +161,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Family directory; defaults to the manifest parent.",
     )
     parser.add_argument(
+        "--overlay",
+        action="append",
+        default=[],
+        help=(
+            "Partial template deep-merged over the template; repeatable, "
+            "applied in order (e.g. examples/density-tiers/run.tier2.yaml)."
+        ),
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Do not write; exit 1 when at least one case would change.",
@@ -122,13 +178,21 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest_path = Path(args.manifest)
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
-    template = yaml.safe_load(Path(args.template).read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or not isinstance(template, dict):
-        print("manifest and template must be YAML mappings.", file=sys.stderr)
-        return 2
     family = (
         manifest_path.parent if args.root is None else Path(args.root).resolve()
     )
+    try:
+        template = load_template(
+            Path(args.template),
+            [Path(path) for path in args.overlay],
+            family,
+        )
+    except (OSError, TypeError) as error:
+        print(f"cannot load the template: {error}", file=sys.stderr)
+        return 2
+    if not isinstance(manifest, dict):
+        print("manifest and template must be YAML mappings.", file=sys.stderr)
+        return 2
 
     changed: list[Path] = []
     total = 0

@@ -8,7 +8,7 @@ from adsorption.base import (
 )
 from adsorption.base.pipeline import AdsorptionConfigurationPipeline
 
-from adsorption._helpers import CountingGenerator
+from helpers import CountingGenerator
 
 
 class _Even(AdsorptionConfigurationFilterABC):

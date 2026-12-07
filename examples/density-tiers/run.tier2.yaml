@@ -1,13 +1,23 @@
 # Sampling-density tier 2 of 5 (low -> high).
+#
+# Overlay: only the keys that differ from the run.template.yaml of the
+# example family. examples/build_cases.py deep-merges it over that template
+# (lists such as `filters` are replaced whole), then applies the identity of
+# each case. The `_overlay_` marker is what makes TEMPLATE= work.
+#
 # Chain: GeometryFilter -> Lennard-Jones single-point screen. The accepted
 # placements are written to results/accepted.xyz, the input of
 #   adsorption-relax run results/accepted.xyz --config examples/relax.yaml
-# Usage (TEMPLATE wants an absolute path or a path inside the example family):
+#
+# Usage (any of the three families; TEMPLATE wants an absolute path or a
+# path inside the family, OVERLAY too):
+#   OVERLAY=$PWD/examples/density-tiers/run.tier2.yaml examples/0-SingleSite/run_all.sh
 #   TEMPLATE=$PWD/examples/density-tiers/run.tier2.yaml examples/0-SingleSite/run_all.sh
+#   python examples/build_cases.py examples/0-SingleSite/manifest.yaml \
+#       examples/0-SingleSite/run.template.yaml --overlay examples/density-tiers/run.tier2.yaml
 # Grid per (site, conformer): 3200 = 20 directions x 20 orientations x 8 distances.
+_overlay_: true
 adsorbate:
-  conformers: rotamers
-  dihedrals: 6
   max_rotamers: 16
 protocol:
   n_oa: 20
@@ -17,8 +27,6 @@ protocol:
   d_max: 3.0
   d_min_radius_scale: 0.0
   d_max_radius_scale: 0.0
-  anchor: com
-  orientation_kind: auto
 filters:
 - _target_: adsorption.filters.GeometryFilter
   scale: 1.0
@@ -27,14 +35,6 @@ filters:
   e_cut: null
 budget:
   max_candidates: null
-start: 1
-stop: null
-storage:
-  xyz: true  # complete extxyz frames for adsorption-relax
-outputs: ./results
 parallel:
-  backend: loky
   engine: ray
   n_jobs: 6
-  chunk_factor: 4
-  threads_per_worker: 1

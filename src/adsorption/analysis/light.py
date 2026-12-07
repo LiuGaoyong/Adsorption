@@ -367,9 +367,9 @@ def _generator(config: Mapping[str, Any]) -> Any:
     Returns:
         Any: An ``AdsorptionConfigurationGenerator``.
     """
-    from adsorption.runner._run import _build_generator  # noqa: PLC0415
+    from adsorption.runner import build_generator  # noqa: PLC0415
 
-    generator, _ = _build_generator(config)
+    generator, _ = build_generator(config)
     return generator
 
 

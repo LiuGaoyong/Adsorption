@@ -233,6 +233,55 @@ deterministic product and with the random generator at equal generated
 budgets; see its `README.md`. The placements are generated locally; the
 relaxations are left to `relax.sbatch` in each case folder.
 
+### Examples: shared scripts and options
+
+- `examples/_shared/` holds the logic shared by the three families:
+  `run_all.sh <family>` (render, then run every case) and
+  `plot_sites.py <family> --layout single|multi`. The `run_all.sh` and
+  `plot_sites.py` of `0-SingleSite`, `1-MultiSite` and `2-FlexibleAdsorbate`
+  are thin wrappers that pass their own folder, so
+  `examples/0-SingleSite/run_all.sh` and
+  `python examples/1-MultiSite/plot_sites.py --only S2-Cu111` work as before.
+  `run_all.sh` reads `RUNNER`, `SKIP_EXISTING`, `START`, `STOP`, `N_JOBS`,
+  `CONTINUE_ON_ERROR`, `BATCH_DRIVER`, `PYTHON`, `MPLCONFIGDIR`, `TEMPLATE`,
+  `OVERLAY`, `MANIFEST` and `GENERATE_CASES`.
+- `examples/build_cases.py manifest.yaml run.template.yaml [--overlay FILE ...]`
+  renders one `run.yaml` per case (ignored by git) from the family manifest,
+  the template and optional overlays, deep-merged in that order.
+- `examples/density-tiers/run.tier{1..5}.yaml` are sampling-density overlays
+  (low to high; tier 1 is 600 candidates per site and conformer, tier 5
+  200 000). Each lists only the keys it changes and is laid over the
+  `run.template.yaml` of the family. Both forms work:
+
+  ```bash
+  OVERLAY=$PWD/examples/density-tiers/run.tier2.yaml examples/0-SingleSite/run_all.sh
+  TEMPLATE=$PWD/examples/density-tiers/run.tier2.yaml examples/0-SingleSite/run_all.sh
+  ```
+
+  `TEMPLATE=` keeps working because a tier file carries `_overlay_: true`,
+  which tells `build_cases.py` to lay it over the family template.
+- `BATCH_DRIVER=1 examples/0-SingleSite/run_all.sh` runs every rendered case
+  with `examples/run_cases.py` in one Python process (the stack is imported
+  once) instead of one `adsorption-run` per case; `START`, `STOP`, `N_JOBS`
+  and `CONTINUE_ON_ERROR` are passed on.
+- `examples/relax.yaml` holds the `adsorption-relax run` options shared by the
+  families: `adsorption-relax run results/accepted.xyz --config examples/relax.yaml`.
+- In `examples/dft-ref-case/`, `calibrate_tau.py perturb | merge | scan`
+  calibrates the basin tolerances `tau_f` and `tau_e`; `calib.sbatch`
+  relaxes the perturbed copies written by `perturb` for every case on the
+  cluster. `benchmark/` measures Ray against joblib at one to sixteen threads
+  per worker on one node (`bench.sbatch`, `bench_report.py`); its result sets
+  the four CPUs per Ray actor of `relax.sbatch`.
+- The cluster jobs of `dft-ref-case` (`<case>/relax.sbatch`, `calib.sbatch`,
+  `benchmark/bench.sbatch`) are bound to SCNetHPC-HF: partition
+  `hfacnormal01`, exclusive 128-CPU nodes, the `graphatoms` pixi environment
+  and the `SCNetHPC-HF` ssh alias of `sync.sh`. They `source`
+  `dft-ref-case/cluster.env` for the environment, the CPU count and the
+  checkout path (`PIXI_ENV`, `CPUS_PER_NODE`, `CPUS_PER_ACTOR`, `ADS_SRC` can
+  also come from the environment of `sbatch`). The `#SBATCH` lines cannot read
+  variables: on another cluster edit them by hand in the files that
+  `cluster.env` lists, then rerun `python build_refs.py build`.
+
 ## Citation and license
 
 Code: <https://github.com/LiuGaoyong/Adsorption>, GPL-3.0-or-later.

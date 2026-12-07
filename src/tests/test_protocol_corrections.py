@@ -250,7 +250,21 @@ def test_basin_deduplicator_validates_its_parameters() -> None:
         BasinDeduplicator(resolution=0.0)
     with pytest.raises(ValueError):
         BasinDeduplicator(e_tol=-1.0)
+    with pytest.raises(ValueError):
+        BasinDeduplicator(method="nauty")  # type: ignore[arg-type]
     assert BasinDeduplicator().signature()["kind"] == "basin_deduplicator"
+    assert BasinDeduplicator().signature()["method"] == "bondlist"
+
+
+def test_bliss_basin_deduplicator_merges_one_minimum() -> None:
+    stage = BasinDeduplicator(resolution=0.1, e_tol=0.01, method="bliss")
+    first = _cluster_trial(1, dz=0.0, relaxed_dz=0.5, energy=-1.000)
+    second = _cluster_trial(2, dz=0.8, relaxed_dz=0.5, energy=-1.002)
+    third = _cluster_trial(3, dz=0.0, relaxed_dz=0.5, energy=-1.5)
+    assert stage.evaluate(first).reason == "unique"
+    assert stage.evaluate(second).reason == "duplicate"
+    assert stage.evaluate(third).reason == "unique"
+    assert stage.signature()["method"] == "bliss"
 
 
 # -- relaxation tier: reference policy and chaining -------------------------

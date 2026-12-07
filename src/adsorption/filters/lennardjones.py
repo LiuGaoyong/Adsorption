@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from arrayff.potentials.pairwise.calculator import LJCalculator
+from arrayff.interfaces.ase import ArrayFFCalculator
 
 from adsorption.filters.relaxation import EnergyFilter, OptimizedEnergyFilter
 
@@ -51,7 +51,7 @@ class LennardJonesScreenFilter(EnergyFilter):
         """
         super().__init__(
             e_cut,
-            LJCalculator(),
+            ArrayFFCalculator("lj"),
             reject_on_unconverged=reject_on_unconverged,
             e_bind_cut=e_bind_cut,
             **kwargs,
@@ -106,7 +106,7 @@ class LennardJonesEnergyFilter(OptimizedEnergyFilter):
         """
         super().__init__(
             e_cut=e_cut,
-            calculator=LJCalculator(),
+            calculator=ArrayFFCalculator("lj"),
             fmax=fmax,
             max_steps=max_steps,
             method=method,

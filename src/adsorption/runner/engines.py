@@ -1,0 +1,533 @@
+"""Serial, joblib and Ray evaluation of a candidate interval.
+
+Engine selection (:func:`adsorption.runner._run._resolve_engine`) stays in
+:mod:`adsorption.runner._run`; the helpers shared with the relaxation module
+live in :mod:`adsorption._engines`. Split out of
+:mod:`adsorption.runner._run`, which re-exports every name.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import shutil
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ase import Atoms
+from ase.db import connect
+from joblib import Parallel, cpu_count, delayed
+
+from adsorption._engines import limit_threads, start_ray
+from adsorption.base import FilterStage, Trial
+from adsorption.base.pipeline import (
+    AdsorptionConfigurationPipeline,
+    evaluate_trial,
+)
+from adsorption.runner.dedup_global import _GlobalDedup
+from adsorption.runner.storage import (
+    _accepted_atoms,
+    _merge_structures,
+    _open_text,
+    _record_line,
+    _record_payload,
+    _row_from_payload,
+    _row_payload,
+    _Storage,
+)
+
+# The logger keeps the name of the original module, so log filters and
+# handlers configured for ``adsorption.runner._run`` keep working.
+_LOG = logging.getLogger("adsorption.runner._run")
+
+def _run_interval(
+    generator: Any,
+    filters: Sequence[FilterStage],
+    start: int,
+    stop: int,
+    records_path: Path,
+    structures_path: Path,
+    storage: _Storage,
+    keep_accepted: bool = False,
+) -> dict[str, Any]:
+    """Evaluate one index interval into record and structure chunks.
+
+    Args:
+        generator: Process A.
+        filters: Process-B tiers.
+        start: First one-based index (inclusive).
+        stop: Last one-based index (inclusive).
+        records_path: Chunk JSONL path.
+        structures_path: Chunk database path.
+        storage: Which records reach the sidecars.
+        keep_accepted: Write every accepted record to the chunk file even
+            when ``storage`` would drop it; the driver needs them for the
+            global deduplication pass and applies the policy afterwards.
+
+    Returns:
+        dict[str, Any]: The interval statistics.
+    """
+    pipeline = AdsorptionConfigurationPipeline(generator, filters)
+    total = 0
+    accepted = 0
+    failures: Counter[str] = Counter()
+    structures_path.unlink(missing_ok=True)
+    with (
+        open(records_path, "w", encoding="utf-8") as stream,
+        connect(str(structures_path)) as database,
+    ):
+        for record in pipeline.run(start, stop):
+            total += 1
+            if record.first_failed is not None:
+                failures[record.first_failed] += 1
+                if storage.wants(record.first_failed):
+                    stream.write(_record_line(record, filters))
+                continue
+            accepted += 1
+            if keep_accepted or storage.wants(None):
+                stream.write(_record_line(record, filters))
+            atoms = _accepted_atoms(record)
+            if atoms is not None:
+                stored, data = _row_payload(atoms, record.trial, storage)
+                database.write(stored, key_value_pairs=data)
+    return {
+        "total": total,
+        "accepted": accepted,
+        "first_failed": dict(failures),
+    }
+
+
+def _split(start: int, stop: int, n_chunks: int) -> list[tuple[int, int]]:
+    """Split a one-based index interval into contiguous chunks."""
+    total = stop - start + 1
+    count = max(1, min(int(n_chunks), total))
+    size = int(math.ceil(total / count))
+    return [
+        (first, min(first + size - 1, stop))
+        for first in range(start, stop + 1, size)
+    ]
+
+
+def _workers(n_jobs: int) -> int:
+    """Return the effective worker count for chunk sizing."""
+    if n_jobs < 0:
+        return max(1, cpu_count() + 1 + n_jobs)
+    return max(1, n_jobs)
+
+
+_THREAD_ENV = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+def _init_worker(threads: int) -> None:
+    """Limit BLAS and Torch threads in one worker process."""
+    limit_threads(threads, _THREAD_ENV)
+
+
+_PARALLEL_ENGINES = ("auto", "joblib", "ray")
+
+_REORDER_FACTOR = 8
+"""Reorder-buffer capacity of the Ray engine, in in-flight windows."""
+
+
+@dataclass(frozen=True)
+class _TrialVerdict:
+    """One trial evaluated by a filter actor.
+
+    Attributes:
+        payload: The JSON-safe record payload of the trial.
+        atoms: The accepted structure, or ``None`` when the trial was
+            rejected.
+    """
+
+    payload: dict[str, Any]
+    atoms: Atoms | None = None
+
+
+class _FilterActor:
+    """Process-B actor: evaluate trials with a private filter chain.
+
+    The actor owns its own copy of the filters, so a stateful filter such as
+    the energetic tier never shares its caches between workers. It receives
+    the :class:`~adsorption.base.Trial` objects generated by process A and
+    returns one :class:`_TrialVerdict` per trial. Ray turns this class into a
+    remote actor; the class itself is a plain object so it can be tested
+    without Ray.
+    """
+
+    def __init__(
+        self,
+        filters: Sequence[FilterStage],
+        threads: int = 0,
+    ) -> None:
+        """Store a private copy of the filter chain.
+
+        Args:
+            filters: Process-B tiers, applied in order.
+            threads: BLAS and Torch thread budget of this actor; ``0``
+                leaves the process defaults untouched.
+        """
+        _init_worker(int(threads))
+        self._filters: tuple[FilterStage, ...] = tuple(filters)
+
+    def evaluate(self, trial: Trial) -> _TrialVerdict:
+        """Evaluate one trial through the filter chain.
+
+        Args:
+            trial: The trial generated by process A.
+
+        Returns:
+            _TrialVerdict: The record payload and the accepted structure, if
+            any.
+        """
+        record = evaluate_trial(trial, self._filters)
+        return _TrialVerdict(
+            payload=_record_payload(record, self._filters),
+            atoms=_accepted_atoms(record),
+        )
+
+def _setup_ray(
+    workers: int,
+    cpus_per_actor: int,
+    address: str | None,
+) -> tuple[Any, int, int]:
+    """Initialise Ray and size the actor pool.
+
+    A local Ray instance is started with exactly as many logical CPUs as the
+    configured workers need, so the actor count follows ``parallel.n_jobs``
+    and every actor receives ``parallel.threads_per_worker`` CPUs. When an
+    existing cluster is reused, the pool is clamped to the CPUs it advertises.
+    An existing local instance is reused as-is.
+
+    Args:
+        workers: Configured worker count, i.e. the desired actor count.
+        cpus_per_actor: CPUs reserved by one actor.
+        address: Ray cluster address, or ``None`` for a local instance.
+
+    Returns:
+        tuple[Any, int, int]: The imported ``ray`` module, the actor count
+        and the CPU reservation per actor.
+
+    Raises:
+        Exception: If Ray cannot be initialised.
+    """
+    import ray  # noqa: PLC0415 - optional dependency # type: ignore
+
+    cpus = max(1, int(cpus_per_actor))
+    started_here = not ray.is_initialized()
+    try:
+        if started_here:
+            start_ray(ray, address, max(1, int(workers) * cpus))
+        total = float(ray.cluster_resources().get("CPU", 0.0))
+        if total < cpus:
+            return ray, 1, max(1, int(total))
+        actors = max(1, min(int(workers), int(total // cpus)))
+        return ray, actors, cpus
+    except Exception:
+        if started_here and ray.is_initialized():
+            ray.shutdown()
+        raise
+
+def _run_ray(
+    generator: Any,
+    filters: Sequence[FilterStage],
+    records_path: Path,
+    accepted_path: Path,
+    *,
+    storage: _Storage,
+    first: int,
+    last: int,
+    workers: int,
+    threads_per_worker: int,
+    chunk_factor: int,
+    address: str | None,
+    allow_fallback: bool,
+) -> tuple[dict[str, Any] | None, int]:
+    """Evaluate an index interval with a Ray actor pool.
+
+    The generator runs in the driver process and yields
+    :class:`~adsorption.base.Trial` objects; every trial is submitted to one
+    actor of a :class:`ray.util.ActorPool`. A bounded in-flight window and a
+    bounded reorder buffer keep memory flat; results are drained as they
+    finish and reordered by candidate index before writing, so the sidecars
+    stay in candidate-index order. A slow trial does not stall the other
+    actors until the reorder buffer is full.
+
+    Args:
+        generator: Process A, iterated in this process.
+        filters: Process-B tiers, copied into every actor.
+        records_path: Path of the JSONL sidecar to write.
+        accepted_path: Path of the accepted-structure database to write.
+        storage: Which records and structures reach the sidecars.
+        first: First one-based index (inclusive).
+        last: Last one-based index (inclusive).
+        workers: Configured worker count, i.e. the desired actor count.
+        threads_per_worker: BLAS and Torch thread budget and CPU reservation
+            of one actor.
+        chunk_factor: In-flight window multiplier over the actor count.
+        address: Ray cluster address, or ``None`` for a local instance.
+        allow_fallback: Whether an unavailable Ray falls back to joblib.
+
+    Returns:
+        tuple[dict[str, Any] | None, int]: The interval statistics and the
+        actor count, or ``(None, 0)`` when Ray is unavailable and a fallback
+        is allowed.
+    """
+    try:
+        import ray  # noqa: PLC0415 - optional dependency # type: ignore
+        from ray.util.actor_pool import ActorPool  # noqa: PLC0415 # type: ignore
+    except Exception as error:  # noqa: BLE001 - fallback needs any failure
+        if allow_fallback:
+            _LOG.warning("Ray is not importable (%s); using joblib.", error)
+            return None, 0
+        raise
+
+    try:
+        ray, n_actors, cpus = _setup_ray(
+            workers, max(1, int(threads_per_worker)), address
+        )
+    except Exception as error:
+        if allow_fallback:
+            _LOG.warning("Ray could not start (%s); using joblib.", error)
+            return None, 0
+        raise
+
+    actor_cls = ray.remote(num_cpus=cpus)(_FilterActor)
+    filters_ref = ray.put(tuple(filters))
+    actors: list[Any] = []
+    window = max(1, int(n_actors) * max(1, int(chunk_factor)))
+    # Finished results wait in the reorder buffer for the candidates before
+    # them. One slow trial would let it grow without limit, so no new trial
+    # is submitted while it is full; the missing candidate is then in flight
+    # and the loop simply waits for it.
+    buffer_limit = _REORDER_FACTOR * window
+    trials = generator.generate(first, last)
+    pending = 0
+    exhausted = False
+    total = 0
+    accepted = 0
+    failures: Counter[str] = Counter()
+    dedup = _GlobalDedup.from_filters(filters)
+
+    def submit(actor: Any, trial: Trial) -> Any:
+        return actor.evaluate.remote(trial)
+
+    try:
+        for _ in range(n_actors):
+            actors.append(
+                actor_cls.remote(filters_ref, int(threads_per_worker))
+            )
+        pool = ActorPool(actors)
+        buffer: dict[int, _TrialVerdict] = {}
+        next_index = int(first)
+        accepted_path.unlink(missing_ok=True)
+        with (
+            connect(str(accepted_path)) as database,
+            _open_text(records_path, storage.compression) as stream,
+        ):
+
+            def consume(result: _TrialVerdict) -> None:
+                nonlocal total, accepted
+                total += 1
+                if dedup is not None:
+                    # Results arrive here in candidate-index order, so the
+                    # global pass sees the same first occurrence as a
+                    # serial run would.
+                    dedup.apply(result.payload)
+                failed = result.payload["first_failed"]
+                if failed is not None:
+                    failures[str(failed)] += 1
+                    if storage.wants(failed):
+                        stream.write(
+                            json.dumps(result.payload, ensure_ascii=False)
+                            + "\n"
+                        )
+                    return
+                accepted += 1
+                if storage.wants(None):
+                    stream.write(
+                        json.dumps(result.payload, ensure_ascii=False) + "\n"
+                    )
+                if result.atoms is not None:
+                    stored, data = _row_from_payload(
+                        result.atoms, result.payload, storage
+                    )
+                    database.write(stored, key_value_pairs=data)
+
+            while True:
+                while (
+                    not exhausted
+                    and pending < window
+                    and len(buffer) < buffer_limit
+                ):
+                    try:
+                        trial = next(trials)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    pool.submit(submit, trial)
+                    pending += 1
+                if pending == 0:
+                    break
+                result = pool.get_next_unordered()
+                pending -= 1
+                buffer[int(result.payload["index"])] = result
+                while next_index in buffer:
+                    consume(buffer.pop(next_index))
+                    next_index += 1
+            for index in sorted(buffer):
+                consume(buffer.pop(index))
+    finally:
+        for actor in actors:
+            try:
+                ray.kill(actor, no_restart=True)
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+
+    return {
+        "total": total,
+        "accepted": accepted,
+        "first_failed": dict(failures),
+        "n_duplicates_global": 0 if dedup is None else dedup.n_duplicates,
+    }, n_actors
+
+def _run_chunks(
+    generator: Any,
+    filters: Sequence[FilterStage],
+    records_path: Path,
+    accepted_path: Path,
+    *,
+    storage: _Storage,
+    first: int,
+    last: int,
+    output_dir: Path,
+    n_jobs: int,
+    backend: str,
+    workers: int,
+    chunk_factor: int,
+    threads_per_worker: int,
+    verbose: int,
+) -> list[dict[str, Any]]:
+    """Evaluate an index interval in chunks and merge the chunk sidecars.
+
+    Args:
+        generator: Process A.
+        filters: Process-B tiers.
+        records_path: Path of the merged JSONL sidecar.
+        accepted_path: Path of the merged accepted-structure database.
+        storage: Which records and structures reach the sidecars.
+        first: First one-based index (inclusive).
+        last: Last one-based index (inclusive).
+        output_dir: Campaign output directory.
+        n_jobs: Configured joblib worker count.
+        backend: joblib backend.
+        workers: Effective worker count used for chunk sizing.
+        chunk_factor: Chunks per worker.
+        threads_per_worker: BLAS and Torch thread budget per worker.
+        verbose: joblib verbosity.
+
+    Returns:
+        list[dict[str, Any]]: One interval statistic per chunk.
+    """
+    chunks_dir = output_dir / ".chunks"
+    if chunks_dir.exists():
+        shutil.rmtree(chunks_dir)
+    chunks_dir.mkdir()
+
+    chunk_count = (
+        1 if n_jobs == 1 else min(last - first + 1, workers * chunk_factor)
+    )
+    ranges = _split(first, last, chunk_count)
+    paths = [
+        chunks_dir / f"chunk_{index:05d}.jsonl" for index in range(len(ranges))
+    ]
+    db_paths = [
+        chunks_dir / f"chunk_{index:05d}.db" for index in range(len(ranges))
+    ]
+    dedup = _GlobalDedup.from_filters(filters)
+    keep_accepted = dedup is not None and n_jobs != 1
+    if n_jobs == 1:
+        results = [
+            _run_interval(generator, filters, begin, end, path, db, storage)
+            for (begin, end), path, db in zip(ranges, paths, db_paths)
+        ]
+    else:
+        results = Parallel(
+            n_jobs=n_jobs,
+            backend=backend,
+            verbose=verbose,
+            initializer=_init_worker,
+            initargs=(threads_per_worker,),
+        )(
+            delayed(_run_interval)(
+                generator,
+                filters,
+                begin,
+                end,
+                path,
+                db,
+                storage,
+                keep_accepted,
+            )
+            for (begin, end), path, db in zip(ranges, paths, db_paths)
+        )
+
+    records_path.unlink(missing_ok=True)
+    duplicates: set[int] = set()
+    if keep_accepted:
+        assert dedup is not None
+        # The chunk files are read in candidate-index order, so the first
+        # occurrence of a key is the one that survives, as in a serial run.
+        stream = (
+            None
+            if storage.records == "none"
+            else _open_text(records_path, storage.compression)
+        )
+        try:
+            for path in paths:
+                if not path.exists():
+                    continue
+                with path.open("r", encoding="utf-8") as chunk:
+                    for line in chunk:
+                        payload = json.loads(line)
+                        if dedup.apply(payload):
+                            duplicates.add(int(payload["index"]))
+                        if stream is not None and storage.wants(
+                            payload["first_failed"]
+                        ):
+                            stream.write(
+                                json.dumps(payload, ensure_ascii=False) + "\n"
+                            )
+        finally:
+            if stream is not None:
+                stream.close()
+        if dedup.n_duplicates:
+            results.append(
+                {
+                    "total": 0,
+                    "accepted": -dedup.n_duplicates,
+                    "first_failed": dict(dedup.n_by_stage),
+                    "n_duplicates_global": dedup.n_duplicates,
+                }
+            )
+    elif storage.records != "none":
+        with _open_text(records_path, storage.compression) as stream:
+            for path in paths:
+                if path.exists():
+                    with path.open("r", encoding="utf-8") as chunk:
+                        shutil.copyfileobj(chunk, stream)
+    _merge_structures(db_paths, accepted_path, duplicates)
+    for path in paths:
+        path.unlink(missing_ok=True)
+    for path in db_paths:
+        path.unlink(missing_ok=True)
+    chunks_dir.rmdir()
+    return results

@@ -56,7 +56,7 @@ from graphatoms.system import System as _System
 
 from adsorption.analysis.basins import fingerprint as _fingerprint
 from adsorption.analysis.labels import LabelThresholds, label_structure
-from adsorption.filters.geometry import _cross_pairs
+from adsorption.filters.geometry import cross_pairs as _cross_pairs
 from adsorption.geometry.contact import (
     _floor_table,
     adaptive_contact,
@@ -65,7 +65,7 @@ from adsorption.geometry.contact import (
 from adsorption.geometry.contact import adsorbate_radius as _radius
 from adsorption.geometry.contact import contact_distance as _contact_distance
 from adsorption.geometry.distance import distance_array
-from adsorption.geometry.rotation import apply_quaternion
+from adsorption.geometry.quaternion import apply_quaternion
 from adsorption.geometry.site import build_site
 
 __all__ = [

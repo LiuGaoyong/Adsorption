@@ -733,8 +733,8 @@ SBATCH = """#!/bin/bash
 #SBATCH --output=relax-%j.out
 # Relax the placements of this case with the potential of relax.yaml.
 # Written for SCNetHPC-HF (128 CPUs per node, the `graphatoms` pixi
-# environment); adapt the partition, the environment and the CPU count
-# elsewhere. One `adsorption-relax run` per campaign (arm, seed, rung);
+# environment); adapt ../cluster.env and the #SBATCH lines above (see the
+# list in cluster.env) elsewhere. One `adsorption-relax run` per campaign (arm, seed, rung);
 # every run resumes if the job is submitted again.
 #
 # Ray actors with CPUS_PER_ACTOR CPUs (and Torch threads) each; see
@@ -747,14 +747,9 @@ SBATCH = """#!/bin/bash
 #   sbatch relax.sbatch                         # everything
 set -euo pipefail
 cd "${{SLURM_SUBMIT_DIR:-$(dirname "$0")}}"   # submit from the case folder
-export LANG=C LC_ALL=C PYTHONUNBUFFERED=1
-export PATH="$HOME/.pixi/envs/graphatoms/bin:$HOME/.pixi/bin:$PATH"
-export MPLCONFIGDIR="$HOME/.cache/matplotlib"
-# A synced checkout shadows the installed package when it is present.
-ADS_SRC="${{ADS_SRC:-$HOME/Adsorption/src}}"
-[ -d "$ADS_SRC/adsorption" ] && export PYTHONPATH="$ADS_SRC${{PYTHONPATH:+:$PYTHONPATH}}"
-CPUS_PER_ACTOR="${{CPUS_PER_ACTOR:-4}}"
-ACTORS="${{ACTORS:-$(( ${{SLURM_CPUS_PER_TASK:-128}} / CPUS_PER_ACTOR ))}}"
+# PATH, PYTHONPATH, MPLCONFIGDIR, CPUS_PER_ACTOR, NODE_CPUS: ../cluster.env
+source ../cluster.env
+ACTORS="${{ACTORS:-$(( NODE_CPUS / CPUS_PER_ACTOR ))}}"
 STAGE="${{STAGE:-all}}"   # manual | sweep | ablation | all
 RUNGS="${{RUNGS:-}}"      # rungs to relax, e.g. "g00100 g00300"; empty: all
 echo "host=$(hostname) actors=$ACTORS cpus_per_actor=$CPUS_PER_ACTOR stage=$STAGE"
@@ -762,7 +757,7 @@ echo "host=$(hostname) actors=$ACTORS cpus_per_actor=$CPUS_PER_ACTOR stage=$STAG
 # One Ray instance for the whole job: every campaign connects to it instead
 # of starting its own, which took about a minute each time.
 export RAY_AUTH_MODE=disabled
-ray start --head --num-cpus="${{SLURM_CPUS_PER_TASK:-128}}" \\
+ray start --head --num-cpus="$NODE_CPUS" \\
     --include-dashboard=false --disable-usage-stats >/dev/null
 trap 'ray stop --force >/dev/null 2>&1' EXIT
 
@@ -966,7 +961,7 @@ def calibrate(args: argparse.Namespace) -> None:
     component and distance, and the direction grid takes the rest.
     """
     from adsorption.geometry.grids import FibonacciGrid  # noqa: PLC0415
-    from adsorption.geometry.rotations import FixedRotation  # noqa: PLC0415
+    from adsorption.geometry.rotation_sets import FixedRotation  # noqa: PLC0415
     from adsorption.runner._run import _build_generator  # noqa: PLC0415
 
     for name in CASES:
