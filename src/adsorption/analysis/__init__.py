@@ -23,7 +23,11 @@ Nothing in this package evaluates an energy.
 
 from __future__ import annotations
 
-from adsorption.analysis.basins import cluster_minima, fingerprint
+from adsorption.analysis.basins import (
+    classify_motifs_and_basins,
+    cluster_minima,
+    fingerprint,
+)
 from adsorption.analysis.criteria import (
     adsorbate_azimuth,
     adsorbate_tilt,
@@ -59,6 +63,7 @@ __all__ = [
     "adsorbate_bonds",
     "analyse_runs",
     "budget_report",
+    "classify_motifs_and_basins",
     "cluster_minima",
     "covering_radius",
     "dedup_report",

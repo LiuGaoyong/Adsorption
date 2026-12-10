@@ -25,14 +25,15 @@ once.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
 from ase.geometry import get_distances
 from ase.neighborlist import neighbor_list
 
-__all__ = ["cluster_minima", "fingerprint"]
+__all__ = ["classify_motifs_and_basins", "cluster_minima", "fingerprint"]
 
 
 def _padded(values: np.ndarray, length: int, r_cut: float) -> np.ndarray:
@@ -184,3 +185,118 @@ def cluster_minima(
             labels[root] = next_label
             next_label += 1
     return labels[roots]
+
+
+def classify_motifs_and_basins(
+    structures: Sequence[Atoms],
+    energies: Sequence[float] | np.ndarray,
+    n_substrate: int,
+    *,
+    reference_substrate: Any = None,
+    substrate_color: Literal["wl", "cn", "element"] = "wl",
+    include_hbonds: bool = True,
+    tau_f: float = 0.08,
+    tau_e: float = 0.01,
+    r_cut: float = 6.0,
+    length: int = 32,
+    bonds: Mapping[str, Any] | None = None,
+) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """Classify relaxed structures into discrete motifs and geometric basins.
+
+    Level 1 computes the local bipartite-cut BLISS motif key
+    (:func:`adsorption.dedup.local_bliss_key`) of each structure, which
+    partitions structures strictly by their chemical-bonding topology,
+    hydrogen-bond pattern, and clean-substrate site symmetry without any
+    rounding-grid boundary. Level 2 applies continuous local distance
+    fingerprints (:func:`fingerprint` and :func:`cluster_minima`) strictly
+    within each discrete motif bucket, resolving distinct rotamers or tilt
+    sub-basins that share one bonding motif.
+
+    Args:
+        structures: Relaxed complexes with leading substrate atoms.
+        energies: Relaxed energies in eV, matching ``structures``.
+        n_substrate: Number of leading substrate atoms.
+        reference_substrate: Optional clean reference substrate (:class:`Atoms`
+            or ``graphatoms.SubstrateReference``).
+        substrate_color: Substrate vertex color resolution (``"wl"``, ``"cn"``,
+            or ``"element"``).
+        include_hbonds: Insert virtual hydrogen-bond vertices for
+            non-covalent ``H...X`` contacts (``X in {N, O, F}``).
+        tau_f: Intra-motif fingerprint tolerance in Angstrom.
+        tau_e: Intra-motif energy tolerance in eV.
+        r_cut: Clamping cutoff in Angstrom for :func:`fingerprint`.
+        length: Distances kept per element pair in :func:`fingerprint`.
+        bonds: Optional bond-perception config mapping.
+
+    Returns:
+        tuple[list[str], np.ndarray, np.ndarray]: ``(motif_keys, motif_ids,
+        basin_ids)``, where both ``motif_ids`` and ``basin_ids`` are numbered
+        from zero in order of increasing lowest energy.
+
+    Raises:
+        ValueError: If ``structures`` and ``energies`` have different lengths
+            or tolerances are negative.
+    """
+    from adsorption.dedup import local_bliss_key  # noqa: PLC0415
+
+    energy = np.asarray(energies, dtype=float)
+    if len(structures) != len(energy):
+        raise ValueError("structures and energies must have equal lengths.")
+    if tau_f < 0.0 or tau_e < 0.0:
+        raise ValueError("tau_f and tau_e must not be negative.")
+    count = len(structures)
+    if count == 0:
+        empty = np.empty(0, dtype=int)
+        return [], empty, empty
+
+    motif_keys = [
+        local_bliss_key(
+            atoms,
+            n_substrate=int(n_substrate),
+            reference_substrate=reference_substrate,
+            substrate_color=substrate_color,
+            include_hbonds=include_hbonds,
+            bonds=bonds,
+        )
+        for atoms in structures
+    ]
+    fps = np.vstack(
+        [
+            fingerprint(
+                atoms, int(n_substrate), r_cut=float(r_cut), length=int(length)
+            )
+            for atoms in structures
+        ]
+    )
+
+    by_motif: dict[str, list[int]] = {}
+    for idx, key in enumerate(motif_keys):
+        by_motif.setdefault(key, []).append(idx)
+
+    ordered_motifs = sorted(
+        by_motif,
+        key=lambda k: (float(np.min(energy[by_motif[k]])), by_motif[k][0]),
+    )
+    motif_ids = np.empty(count, dtype=int)
+    raw_pairs: list[tuple[float, int, list[int]]] = []
+    for m_id, key in enumerate(ordered_motifs):
+        members = by_motif[key]
+        motif_ids[members] = m_id
+        sub_labels = cluster_minima(
+            fps[members], energy[members], tau_f=tau_f, tau_e=tau_e
+        )
+        for b_local in range(int(sub_labels.max()) + 1):
+            sub_idx = [
+                members[pos]
+                for pos, lab in enumerate(sub_labels.tolist())
+                if lab == b_local
+            ]
+            raw_pairs.append(
+                (float(np.min(energy[sub_idx])), sub_idx[0], sub_idx)
+            )
+
+    raw_pairs.sort(key=lambda item: (item[0], item[1]))
+    basin_ids = np.empty(count, dtype=int)
+    for b_id, (_, _, members) in enumerate(raw_pairs):
+        basin_ids[members] = b_id
+    return motif_keys, motif_ids, basin_ids
