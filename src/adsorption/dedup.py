@@ -36,7 +36,132 @@ from ase import Atoms
 from adsorption._bliss import BondRule, fast_bliss_key
 from adsorption.base import Trial, Verdict, canonical_key
 
-__all__ = ["BasinDeduplicator", "TrialDeduplicator", "bliss_key"]
+__all__ = [
+    "BasinDeduplicator",
+    "TrialDeduplicator",
+    "bliss_key",
+    "local_bliss_key",
+]
+
+_REF_CACHE: dict[tuple[Any, ...], Any] = {}
+_REF_CACHE_LIMIT = 16
+
+
+def _parse_bonds_dict(rule: BondRule) -> dict[str, Any] | None:
+    """Convert a :class:`BondRule` to graphatoms' ``parse_bonds`` mapping."""
+    if rule.is_default:
+        return None
+    if rule.method == "raw":
+        return {
+            "method": "raw",
+            "cfg": {
+                "plus_factor": rule.plus_factor,
+                "multiply_factor": rule.multiply_factor,
+            },
+        }
+    return {"method": "pymatgen", "cfg": rule.strategy}
+
+
+def _cached_reference(substrate: Any, rule: BondRule) -> Any:
+    """Return a cached :class:`graphatoms.SubstrateReference` for a slab."""
+    if substrate is None:
+        return None
+    from graphatoms.system.local_key import SubstrateReference  # noqa: PLC0415
+
+    if isinstance(substrate, SubstrateReference):
+        return substrate
+    if not isinstance(substrate, Atoms):
+        raise TypeError(
+            "reference_substrate must be an ASE Atoms or SubstrateReference, "
+            f"got {type(substrate)}."
+        )
+    key = (
+        np.ascontiguousarray(substrate.positions, dtype=float).tobytes(),
+        np.asarray(substrate.numbers, dtype=np.int64).tobytes(),
+        np.ascontiguousarray(substrate.cell.array, dtype=float).tobytes(),
+        np.asarray(substrate.pbc, dtype=bool).tobytes(),
+        rule.method,
+        rule.plus_factor,
+        rule.multiply_factor,
+        id(rule.strategy),
+    )
+    ref = _REF_CACHE.get(key)
+    if ref is None:
+        if len(_REF_CACHE) >= _REF_CACHE_LIMIT:
+            _REF_CACHE.clear()
+        ref = SubstrateReference.from_substrate(
+            substrate, parse_bonds=_parse_bonds_dict(rule)
+        )
+        _REF_CACHE[key] = ref
+    return ref
+
+
+def local_bliss_key(
+    atoms: Atoms,
+    *,
+    n_substrate: int | None = None,
+    reference_substrate: Any = None,
+    substrate_color: Literal["wl", "cn", "element"] = "wl",
+    include_hbonds: bool = True,
+    bonds: BondRule | Mapping[str, Any] | None = None,
+) -> str:
+    """Return the local bipartite-cut BLISS motif key of an adsorbate complex.
+
+    Substrate-substrate covalent bonds are removed before canonical labelling so
+    bulk/slab bond-perception jitter near a distance threshold cannot flip the
+    key, while directly contacted substrate atoms retain their clean-substrate
+    environment colors (3-hop Weisfeiler-Lehman rank and clean coordination by
+    default). Optional typed hydrogen-bond virtual vertices distinguish
+    H-bonded versus non-H-bonded adsorption motifs.
+
+    Args:
+        atoms: Full relaxed or placed complex.
+        n_substrate: Number of leading substrate atoms. Defaults to
+            ``atoms.info["n_substrate"]`` or ``len(reference_substrate)``.
+        reference_substrate: Optional clean reference substrate (:class:`Atoms`
+            or ``graphatoms.SubstrateReference``) whose bond topology defines
+            immutable substrate environment colors.
+        substrate_color: Resolution of substrate vertex colors: ``"wl"``
+            (3-hop WL rank + clean CN + Z), ``"cn"`` (clean CN + Z), or
+            ``"element"`` (Z only).
+        include_hbonds: Insert virtual hydrogen-bond vertices for
+            non-covalent ``H...X`` contacts (``X in {N, O, F}``) in
+            ``[1.25, 2.20]`` Angstrom.
+        bonds: Bond perception rule, as graphatoms' ``parse_bonds``.
+
+    Returns:
+        str: The 32-character MD5 canonical motif key.
+
+    Raises:
+        ValueError: If ``n_substrate`` cannot be determined or is out of range.
+    """
+    from graphatoms.system.local_key import (  # noqa: PLC0415
+        local_adsorption_key,
+    )
+
+    rule = BondRule.from_config(bonds)
+    ref = _cached_reference(reference_substrate, rule)
+    resolved_n = n_substrate
+    if resolved_n is None:
+        info_n = atoms.info.get("n_substrate")
+        if isinstance(info_n, (int, np.integer)):
+            resolved_n = int(info_n)
+        elif ref is not None:
+            resolved_n = int(len(ref.numbers))
+    if resolved_n is None or not 0 < int(resolved_n) < len(atoms):
+        raise ValueError(
+            "n_substrate must be provided in (0, len(atoms)), got "
+            f"{resolved_n!r} for len(atoms)={len(atoms)}."
+        )
+    return local_adsorption_key(
+        atoms,
+        is_adsorbate=int(resolved_n),
+        reference=ref,
+        substrate_color=substrate_color,
+        include_hbonds=include_hbonds,
+        method="bliss",
+        parse_bonds=_parse_bonds_dict(rule),
+    )
 
 
 def bliss_key(
@@ -232,8 +357,13 @@ class BasinDeduplicator:
         cutoff: float = 5.0,
         resolution: float = 0.1,
         e_tol: float = 0.01,
-        method: Literal["bondlist", "bliss"] = "bondlist",
+        method: Literal["bondlist", "bliss", "local_bliss"] = "bondlist",
         bonds: BondRule | Mapping[str, Any] | None = None,
+        *,
+        reference_substrate: Any = None,
+        substrate_color: Literal["wl", "cn", "element"] = "wl",
+        include_hbonds: bool = True,
+        tau_f: float | None = 0.08,
     ) -> None:
         """Store the key parameters and an empty basin table.
 
@@ -244,26 +374,46 @@ class BasinDeduplicator:
                 energies differ by more are kept as distinct basins.
             method: ``"bondlist"`` hashes every pair within ``cutoff``
                 (:func:`adsorption.base.canonical_key`). ``"bliss"`` uses the
-                graphatoms canonical labelling of the chemical-bond graph
-                plus its bond-length signature, rounded to
-                ``round(-log10(resolution))`` decimals; it ignores
-                ``cutoff`` and merges structures with the same bonding
-                pattern and bond lengths, so it is coarser than the bond list.
-            bonds: Bond perception of the ``"bliss"`` method, as
+                graphatoms canonical labelling of the full chemical-bond graph
+                plus its rounded bond-length signature. ``"local_bliss"`` uses
+                the two-level local bipartite-cut motif key
+                (:func:`local_bliss_key`) together with an optional continuous
+                intra-motif distance-fingerprint tolerance ``tau_f``.
+            bonds: Bond perception of ``"bliss"`` or ``"local_bliss"``, as
                 graphatoms' ``parse_bonds`` (see :func:`bliss_key`);
                 ``None`` is the raw covalent-radius rule.
+            reference_substrate: Clean reference substrate for
+                ``method="local_bliss"``.
+            substrate_color: Substrate coloring resolution for
+                ``method="local_bliss"`` (``"wl"``, ``"cn"``, or ``"element"``).
+            include_hbonds: Whether ``method="local_bliss"`` inserts virtual
+                hydrogen-bond vertices.
+            tau_f: Intra-motif continuous local distance-fingerprint tolerance
+                in Angstrom for ``method="local_bliss"``; pass ``None`` to
+                deduplicate by ``(motif_key, energy)`` alone.
 
         Raises:
-            ValueError: If a parameter is not a positive finite number
-                (``e_tol`` may be zero), ``method`` is unknown, or ``bonds``
-                is given with ``method="bondlist"``.
+            ValueError: If a parameter is invalid, ``method`` is unknown, or
+                ``bonds`` is given with ``method="bondlist"``.
         """
-        if method not in ("bondlist", "bliss"):
+        if method not in ("bondlist", "bliss", "local_bliss"):
             raise ValueError(
-                f"method must be 'bondlist' or 'bliss', got {method!r}."
+                "method must be 'bondlist', 'bliss', or 'local_bliss', "
+                f"got {method!r}."
             )
-        if bonds is not None and method != "bliss":
-            raise ValueError("bonds only applies to method='bliss'.")
+        if bonds is not None and method == "bondlist":
+            raise ValueError(
+                "bonds only applies to method='bliss' or 'local_bliss'."
+            )
+        if substrate_color not in ("wl", "cn", "element"):
+            raise ValueError(
+                "substrate_color must be 'wl', 'cn', or 'element', "
+                f"got {substrate_color!r}."
+            )
+        if tau_f is not None and (not np.isfinite(tau_f) or tau_f < 0.0):
+            raise ValueError(
+                f"tau_f must be non-negative or None, got {tau_f}."
+            )
         self.method = method
         self.bonds = BondRule.from_config(bonds)
         if not np.isfinite(cutoff) or cutoff <= 0.0:
@@ -275,7 +425,12 @@ class BasinDeduplicator:
         self.cutoff = float(cutoff)
         self.resolution = float(resolution)
         self.e_tol = float(e_tol)
+        self.reference_substrate = reference_substrate
+        self.substrate_color: Literal["wl", "cn", "element"] = substrate_color
+        self.include_hbonds = bool(include_hbonds)
+        self.tau_f = None if tau_f is None else float(tau_f)
         self._basins: dict[str, list[float]] = {}
+        self._fingerprints: dict[str, list[np.ndarray | None]] = {}
         self.n_duplicates = 0
 
     @property
@@ -310,8 +465,31 @@ class BasinDeduplicator:
         atoms, _ = self.relaxed_structure(trial)
         return self._key(atoms, trial)
 
+    def _resolve_n_substrate(self, atoms: Atoms, trial: Trial) -> int | None:
+        """Resolve ``n_substrate`` from trial metadata, atoms.info, or ref."""
+        n_sub = trial.meta.get("n_substrate")
+        if isinstance(n_sub, (int, np.integer)):
+            return int(n_sub)
+        info_n = atoms.info.get("n_substrate")
+        if isinstance(info_n, (int, np.integer)):
+            return int(info_n)
+        if isinstance(self.reference_substrate, Atoms):
+            return len(self.reference_substrate)
+        if hasattr(self.reference_substrate, "numbers"):
+            return len(self.reference_substrate.numbers)
+        return None
+
     def _key(self, atoms: Atoms, trial: Trial) -> str:
         """Return the key of one structure under the configured method."""
+        if self.method == "local_bliss":
+            return local_bliss_key(
+                atoms,
+                n_substrate=self._resolve_n_substrate(atoms, trial),
+                reference_substrate=self.reference_substrate,
+                substrate_color=self.substrate_color,
+                include_hbonds=self.include_hbonds,
+                bonds=self.bonds,
+            )
         if self.method == "bliss":
             # The substrate cache is keyed on the exact substrate bytes, so a
             # relaxed (moved) substrate simply misses it.
@@ -328,29 +506,58 @@ class BasinDeduplicator:
             atoms, cutoff=self.cutoff, resolution=self.resolution
         )
 
-    def is_duplicate(self, key: str, energy: float | None) -> bool:
-        """Return whether ``(key, energy)`` repeats a registered basin.
+    def is_duplicate(
+        self,
+        key: str,
+        energy: float | None,
+        fingerprint_vec: np.ndarray | None = None,
+    ) -> bool:
+        """Return whether ``(key, energy, fingerprint_vec)`` repeats a basin.
 
-        The pair is registered when it is new. Without an energy the key
-        alone decides.
+        The basin is registered when it is new. Without an energy the key
+        (and optional continuous fingerprint tolerance ``tau_f``) decides.
 
         Args:
-            key: The coarse bond-list hash.
+            key: The coarse or motif hash.
             energy: The relaxed energy in eV, or ``None``.
+            fingerprint_vec: Optional continuous distance fingerprint used when
+                ``method="local_bliss"`` and ``tau_f is not None``.
 
         Returns:
             bool: True when the basin was already registered.
         """
         energies = self._basins.setdefault(key, [])
+        fps = self._fingerprints.setdefault(key, [])
+        use_fp = (
+            self.method == "local_bliss"
+            and self.tau_f is not None
+            and fingerprint_vec is not None
+        )
         if energy is None:
-            if energies:
-                return True
+            for seen_fp in fps:
+                if not use_fp or seen_fp is None:
+                    return True
+                assert self.tau_f is not None
+                if float(np.max(np.abs(seen_fp - fingerprint_vec))) <= (
+                    self.tau_f
+                ):
+                    return True
             energies.append(float("nan"))
+            fps.append(
+                None if fingerprint_vec is None else fingerprint_vec.copy()
+            )
             return False
-        for seen in energies:
-            if np.isnan(seen) or abs(seen - energy) <= self.e_tol:
+        for seen_e, seen_fp in zip(energies, fps, strict=True):
+            e_match = np.isnan(seen_e) or abs(seen_e - energy) <= self.e_tol
+            if not e_match:
+                continue
+            if not use_fp or seen_fp is None:
+                return True
+            assert self.tau_f is not None
+            if float(np.max(np.abs(seen_fp - fingerprint_vec))) <= self.tau_f:
                 return True
         energies.append(float(energy))
+        fps.append(None if fingerprint_vec is None else fingerprint_vec.copy())
         return False
 
     def evaluate(self, trial: Trial) -> Verdict:
@@ -370,11 +577,20 @@ class BasinDeduplicator:
         """
         atoms, energy = self.relaxed_structure(trial)
         key = self._key(atoms, trial)
-        if self.is_duplicate(key, energy):
+        fp: np.ndarray | None = None
+        if self.method == "local_bliss" and self.tau_f is not None:
+            from adsorption.analysis.basins import fingerprint  # noqa: PLC0415
+
+            n_sub = self._resolve_n_substrate(atoms, trial)
+            if n_sub is not None and 0 < n_sub < len(atoms):
+                fp = fingerprint(atoms, n_sub)
+        if self.is_duplicate(key, energy, fingerprint_vec=fp):
             self.n_duplicates += 1
             return Verdict(False, energy, "duplicate", None)
         if isinstance(trial.meta, MutableMapping):
             trial.meta["basin_key"] = key
+            if self.method == "local_bliss":
+                trial.meta["motif_key"] = key
             if energy is not None:
                 trial.meta["relaxed_energy"] = float(energy)
         return Verdict(True, energy, "unique", None)
@@ -393,6 +609,7 @@ class BasinDeduplicator:
     def reset(self) -> None:
         """Forget every basin seen so far."""
         self._basins.clear()
+        self._fingerprints.clear()
         self.n_duplicates = 0
 
     def signature(self) -> Mapping[str, Any]:
@@ -401,15 +618,19 @@ class BasinDeduplicator:
         Returns:
             Mapping[str, Any]: A JSON-serialisable description.
         """
+        extra: dict[str, Any] = {}
+        if self.method == "bliss":
+            extra["bonds"] = dict(self.bonds.config)
+        elif self.method == "local_bliss":
+            extra["bonds"] = dict(self.bonds.config)
+            extra["substrate_color"] = self.substrate_color
+            extra["include_hbonds"] = self.include_hbonds
+            extra["tau_f"] = self.tau_f
         return {
             "kind": "basin_deduplicator",
             "cutoff": self.cutoff,
             "resolution": self.resolution,
             "e_tol": self.e_tol,
             "method": self.method,
-            **(
-                {"bonds": dict(self.bonds.config)}
-                if self.method == "bliss"
-                else {}
-            ),
+            **extra,
         }

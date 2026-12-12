@@ -24,7 +24,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 from ase import Atoms
@@ -365,9 +365,15 @@ def _graphatoms_system(atoms: Atoms) -> Any:
     return System.from_ase(atoms, parse_atoms_is_outer_or_not=True)
 
 
-def _unique_cores(system: System, max_ncore: int) -> list[tuple[int, ...]]:
+def _unique_cores(
+    system: System,
+    max_ncore: int,
+    reduce_method: Literal["wl", "bliss"] = "wl",
+) -> list[tuple[int, ...]]:
     """Return the symmetry-unique site cores of a GraphAtoms system."""
-    masks = system.get_site_core(max_ncore=int(max_ncore))
+    masks = system.get_site_core(
+        max_ncore=int(max_ncore), reduce_method=reduce_method
+    )
     matrix = np.atleast_2d(np.asarray(masks, dtype=bool))
     return [
         tuple(int(index) for index in np.flatnonzero(mask)) for mask in matrix
@@ -426,12 +432,18 @@ class GraphAtomsSites(SiteSource):
     scale: float | None = None
     skin: float | None = None
     sampling: SamplingLike | None = None
+    reduce_method: Literal["wl", "bliss"] = "wl"
 
     def __post_init__(self) -> None:
-        """Validate the core size."""
+        """Validate the core size and symmetry reduction method."""
         if not 1 <= int(self.max_ncore) <= 6:
             raise ValueError(
                 f"max_ncore must be in [1, 6], got {self.max_ncore}."
+            )
+        if self.reduce_method not in ("wl", "bliss"):
+            raise ValueError(
+                "reduce_method must be 'wl' or 'bliss', got "
+                f"{self.reduce_method!r}."
             )
 
     def resolve(self, substrate: Atoms) -> ResolvedSites:
@@ -448,7 +460,9 @@ class GraphAtomsSites(SiteSource):
         """
         system = _graphatoms_system(substrate)
         cores = (
-            _unique_cores(system, int(self.max_ncore))
+            _unique_cores(
+                system, int(self.max_ncore), reduce_method=self.reduce_method
+            )
             if self.unique
             else _all_cores(system, int(self.max_ncore))
         )
@@ -469,7 +483,7 @@ class GraphAtomsSites(SiteSource):
             )
             for core in cores
         )
-        policy = {
+        policy: dict[str, Any] = {
             "kind": "graphatoms",
             "n": len(specs),
             "max_ncore": int(self.max_ncore),
@@ -479,6 +493,8 @@ class GraphAtomsSites(SiteSource):
             "scale": self.scale,
             "skin": self.skin,
         }
+        if self.reduce_method != "wl":
+            policy["reduce_method"] = self.reduce_method
         return ResolvedSites(specs, policy)
 
 

@@ -8,6 +8,7 @@ from adsorption.generate.adsorbate import (
     RotamerEnsemble,
     SingleAdsorbate,
 )
+from adsorption.analysis.basins import classify_motifs_and_basins
 from adsorption.base import (
     AdsorptionConfigurationFilterABC,
     AdsorptionConfigurationGeneratorABC,
@@ -19,7 +20,12 @@ from adsorption.base.pipeline import (
     AdsorptionConfigurationPipeline,
     Record,
 )
-from adsorption.dedup import BasinDeduplicator, TrialDeduplicator
+from adsorption.dedup import (
+    BasinDeduplicator,
+    TrialDeduplicator,
+    bliss_key,
+    local_bliss_key,
+)
 from adsorption.filters import (
     EnergyFilter,
     GeometryFilter,
@@ -77,6 +83,9 @@ __all__ = [
     "Trial",
     "TrialDeduplicator",
     "Verdict",
+    "bliss_key",
+    "classify_motifs_and_basins",
+    "local_bliss_key",
     "GeometricTolerance",
     "GeometricToleranceMixin",
 ]
