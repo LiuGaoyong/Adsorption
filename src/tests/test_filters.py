@@ -390,3 +390,33 @@ def test_record_key_rejects_an_invalid_cutoff() -> None:
     """A non-positive key cutoff is a construction error."""
     with pytest.raises(ValueError):
         EnergyFilter(e_cut=1e6, calculator=EMT(), key_cutoff=0.0)
+
+
+def test_rigid_substrate_lj_matches_arrayff() -> None:
+    """The fast rigid-substrate LJ matches ArrayFF energies and forces."""
+    from arrayff.interfaces.ase import ArrayFFCalculator
+    from ase.build import fcc111, molecule
+
+    from adsorption.filters.lennardjones import RigidSubstrateLJ
+
+    slab = fcc111("Cu", (3, 4, 2), vacuum=6.0, orthogonal=True)
+    ads = molecule("CO")
+    ads.rotate(35, [1, 2, 3])
+    ads.translate(slab.positions[-1] + [0.0, 0.0, 2.3] - ads.positions[0])
+    full = slab.copy()
+    full.extend(ads)
+    evaluator = RigidSubstrateLJ()
+    energy, forces = evaluator.energy_forces(
+        full, len(slab), need_forces=True
+    )
+    assert forces is not None
+    reference = full.copy()
+    reference.calc = ArrayFFCalculator("lj")
+    assert energy == pytest.approx(
+        float(reference.get_potential_energy()), abs=1e-8
+    )
+    reference_forces = reference.get_forces()
+    np.testing.assert_allclose(
+        forces[len(slab) :], reference_forces[len(slab) :], atol=1e-8
+    )
+

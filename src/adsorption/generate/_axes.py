@@ -1,8 +1,8 @@
 """Private axis mixins: expand sites and rigid adsorbates into components.
 
 The mixins are stateless. They read the attributes that the concrete
-generator sets before calling :meth:`_AdsorbateAxisMixin._expand`, and they
-never own an ``__init__`` or a source resolution of their own.
+generator sets before calling :meth:`_SiteAxis_And_AdsorbateAxis_Mixin._expand`,
+and they never own an ``__init__`` or a source resolution of their own.
 """
 
 from __future__ import annotations
@@ -70,13 +70,11 @@ class _SiteAxisMixin:
         return components
 
 
-class _AdsorbateAxisMixin:
+class _SiteAxis_And_AdsorbateAxis_Mixin(_SiteAxisMixin):
     """Expand the rigid adsorbates over the site axis."""
 
     rigids: tuple[RigidAdsorbate, ...]
 
-
-class _SiteAxis_And_AdsorbateAxis_Mixin(_SiteAxisMixin, _AdsorbateAxisMixin):
     def _expand(self) -> list[_Component]:
         """Return the flat component list, adsorbate outermost.
 

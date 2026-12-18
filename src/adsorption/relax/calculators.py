@@ -55,6 +55,9 @@ def _nequip(options: Mapping[str, Any]) -> Calculator:
                 "The 'nequip' calculator needs NequIP; install it with "
                 "pip install 'adsorption[nequip]'."
             ) from error
+    from adsorption._engines import apply_thread_budget  # noqa: PLC0415
+
+    apply_thread_budget()
 
     if hasattr(NequIPCalculator, "from_deployed_model"):
         call: dict[str, Any] = {"model_path": str(model_path), "device": device}

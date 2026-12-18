@@ -44,9 +44,9 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
-from arrayff.optimize import call_optimization
 from ase import Atoms
 from ase.calculators.calculator import Calculator
+from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms
 
 from adsorption.base import AdsorptionConfigurationFilterABC, Trial, Verdict
@@ -58,7 +58,75 @@ __all__ = [
     "OptimizedEnergyFilter",
     "RELAXED_META_KEY",
     "SinglePointResult",
+    "call_optimization",
 ]
+
+_ERROR_INFINITE_POSITION = "Optimization failed because of infinite position."
+
+
+@dataclass(frozen=True)
+class _OptimizationResult:
+    """Minimal optimizer result carrying only the final structure and flag."""
+
+    latest: Atoms
+    converged: bool
+
+
+def _optimizer_class(name: str) -> type[Any]:
+    """Return an optimizer class of :mod:`ase.optimize` by name."""
+    import ase.optimize  # noqa: PLC0415
+    from ase.optimize.optimize import Optimizer  # noqa: PLC0415
+
+    candidate = getattr(ase.optimize, str(name), None)
+    if not (
+        isinstance(candidate, type) and issubclass(candidate, Optimizer)
+    ):
+        raise KeyError(f"Method {name} not found in `ase.optimize`.")
+    return candidate
+
+
+def call_optimization(
+    atoms: Atoms,
+    calc: Calculator | None = None,
+    *,
+    method: str = "LBFGS",
+    max_steps: int = 100,
+    fmax: float = 0.01,
+) -> _OptimizationResult:
+    """Optimise ``atoms`` silently and keep only the final structure.
+
+    Mirrors :func:`arrayff.optimize.call_optimization`'s convergence loop
+    and infinite-position guard while suppressing per-step log output
+    (``logfile=None``) and avoiding per-step ``Atoms.copy()`` snapshots.
+    Only the final coordinates and cached calculator results are copied.
+
+    Args:
+        atoms: The structure to optimise (modified in place).
+        calc: Optional ASE calculator attached to ``atoms`` before running.
+        method: Name of an optimizer class in :mod:`ase.optimize`.
+        max_steps: Maximum number of optimizer steps.
+        fmax: Force convergence criterion in eV/Angstrom.
+
+    Returns:
+        _OptimizationResult: The final structure with cached results and
+        whether the optimizer converged within ``max_steps``.
+    """
+    if calc is not None:
+        atoms.calc = calc
+    assert atoms.calc is not None, "Please set calculator."
+    atoms.calc.reset()
+    optimizer = _optimizer_class(method)(atoms, logfile=None)
+    converged = False
+    for _ in range(int(max_steps)):
+        converged = bool(optimizer.run(steps=1, fmax=float(fmax)))
+        if not np.all(np.isfinite(atoms.positions)):
+            raise RuntimeError(_ERROR_INFINITE_POSITION)
+        if converged:
+            break
+    latest = atoms.copy()
+    if isinstance(atoms.calc, Calculator):
+        latest.calc = SinglePointCalculator(latest, **atoms.calc.results)
+    return _OptimizationResult(latest=latest, converged=bool(converged))
 
 type AdsorbateReference = Literal["conformer", "relaxed", "shared"]
 
@@ -208,8 +276,8 @@ class EnergyFilter(AdsorptionConfigurationFilterABC):
         work = atoms.copy()
         work.constraints = []
         result = call_optimization(
-            calc=self.calculator,
             atoms=work,
+            calc=self.calculator,
             fmax=float(getattr(self, "fmax", 0.01)),
             max_steps=int(getattr(self, "max_steps", 100)),
             method=str(getattr(self, "method", "LBFGS")),
@@ -537,11 +605,11 @@ class OptimizedEnergyFilter(EnergyFilter):
             body = np.arange(n_substrate, len(atoms))
             atoms.constraints = [
                 *atoms.constraints,
-                FixRigidBody(body, trial.atoms.positions[n_substrate:]),
+                FixRigidBody(body, atoms.positions[n_substrate:]),
             ]
         return call_optimization(
-            calc=self.calculator,
             atoms=atoms,
+            calc=self.calculator,
             fmax=self.fmax,
             max_steps=self.max_steps,
             method=self.method,

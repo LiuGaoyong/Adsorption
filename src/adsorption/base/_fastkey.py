@@ -13,11 +13,18 @@ from __future__ import annotations
 import numpy as np
 from arrayff.neighbors import neighbor_list
 from ase import Atoms
-from scipy.spatial import cKDTree
 
-__all__ = ["pair_rows", "supports"]
+from adsorption.geometry.mic import PeriodicImageTree
+
+__all__ = ["pair_rows", "sorted_payload", "supports"]
 
 _CACHE_LIMIT = 16
+_SORT_CACHE_LIMIT = 8
+# Packed sort key: Z_i (12 bits) << 52 | Z_j (12 bits) << 40 | int_d (40 bits)
+_Z_BITS = 12
+_D_BITS = 40
+_Z_MASK = (1 << _Z_BITS) - 1
+_D_MASK = (1 << _D_BITS) - 1
 
 
 def supports(atoms: Atoms) -> bool:
@@ -34,6 +41,41 @@ def supports(atoms: Atoms) -> bool:
     return bool(abs(np.linalg.det(cell)) > 1e-12)
 
 
+def _pack_keys(rows: np.ndarray) -> np.ndarray | None:
+    """Pack non-negative ``(Z_i, Z_j, int_d)`` rows into uint64 sort keys.
+
+    Returns ``None`` when a field does not fit the 12/12/40-bit layout.
+    """
+    if len(rows) == 0:
+        return np.zeros(0, dtype=np.uint64)
+    z_i = rows[:, 0]
+    z_j = rows[:, 1]
+    int_d = rows[:, 2]
+    if (
+        int(z_i.min()) < 0
+        or int(z_j.min()) < 0
+        or int(int_d.min()) < 0
+        or int(z_i.max()) > _Z_MASK
+        or int(z_j.max()) > _Z_MASK
+        or int(int_d.max()) > _D_MASK
+    ):
+        return None
+    return (
+        (z_i.astype(np.uint64) << np.uint64(_D_BITS + _Z_BITS))
+        | (z_j.astype(np.uint64) << np.uint64(_D_BITS))
+        | int_d.astype(np.uint64)
+    )
+
+
+def _unpack_bytes(keys: np.ndarray) -> bytes:
+    """Unpack sorted uint64 keys into little-endian int64 row bytes."""
+    out = np.empty((len(keys), 3), dtype="<i8")
+    out[:, 0] = keys >> np.uint64(_D_BITS + _Z_BITS)
+    out[:, 1] = (keys >> np.uint64(_D_BITS)) & np.uint64(_Z_MASK)
+    out[:, 2] = keys & np.uint64(_D_MASK)
+    return out.tobytes()
+
+
 class _SubstrateBlock:
     """The cached substrate rows and the image tree of one substrate."""
 
@@ -45,57 +87,46 @@ class _SubstrateBlock:
         self.z_j = numbers[np.asarray(j, dtype=int)]
         self.distance = np.asarray(distance, dtype=float)
         self.cutoff = float(cutoff)
-
-        cell = np.asarray(substrate.cell.array, dtype=float)
-        pbc = np.asarray(substrate.pbc, dtype=bool) & cell.any(1)
-        self.pbc = pbc
-        self.cell = cell
-        positions = np.asarray(substrate.positions, dtype=float)
-        if pbc.any():
-            self.inverse = np.linalg.inv(cell)
-            spacing = 1.0 / np.linalg.norm(self.inverse.T, axis=1)
-            reach = np.where(pbc, 1 + np.ceil(cutoff / spacing), 0)
-            reach = reach.astype(int)
-            grid = np.array(
-                np.meshgrid(
-                    *[np.arange(-r, r + 1) for r in reach], indexing="ij"
-                )
-            ).reshape(3, -1).T
-            self.shifts = grid @ cell
-            wrapped = self.wrap(positions)
-        else:
-            self.inverse = None
-            self.shifts = np.zeros((1, 3))
-            wrapped = positions
-        images = wrapped[None, :, :] + self.shifts[:, None, :]
-        images = images.reshape(-1, 3)
-        self.owner = np.tile(np.arange(len(positions)), len(self.shifts))
-        self.tree = cKDTree(images)
+        self.images = PeriodicImageTree(
+            substrate.positions, substrate.cell.array, substrate.pbc, cutoff
+        )
+        self.shifts = self.images.shifts
+        self.pbc = self.images.axes
+        self.cell = self.images.cell
+        self.inverse = self.images.inverse
+        self.owner = self.images.owner
+        self.tree = self.images.tree
+        self._sorted_cache: dict[
+            float, tuple[np.ndarray, np.ndarray | None]
+        ] = {}
 
     def wrap(self, positions: np.ndarray) -> np.ndarray:
         """Wrap positions into the cell along the periodic axes."""
-        if self.inverse is None:
-            return positions
-        frac = positions @ self.inverse
-        frac[:, self.pbc] -= np.floor(frac[:, self.pbc])
-        return frac @ self.cell
+        return self.images.wrap(positions)
+
+    def sorted_rows(
+        self, resolution: float
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Return pre-sorted quantised substrate rows and their packed keys."""
+        cached = self._sorted_cache.get(resolution)
+        if cached is None:
+            int_d = np.rint(self.distance / resolution).astype(np.int64)
+            rows = np.column_stack([self.z_i, self.z_j, int_d])
+            order = np.lexsort((rows[:, 2], rows[:, 1], rows[:, 0]))
+            rows = np.ascontiguousarray(rows[order])
+            keys = _pack_keys(rows)
+            if len(self._sorted_cache) >= _SORT_CACHE_LIMIT:
+                self._sorted_cache.clear()
+            cached = (rows, keys)
+            self._sorted_cache[resolution] = cached
+        return cached
 
     def cross(
         self, adsorbate: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return substrate owner, distance and adsorbate of cross images."""
-        points = self.wrap(adsorbate)
-        found = self.tree.query_ball_point(points, self.cutoff)
-        counts = np.fromiter(
-            (len(f) for f in found), dtype=int, count=len(found)
-        )
-        if counts.sum() == 0:
-            empty = np.zeros(0, dtype=int)
-            return empty, np.zeros(0, dtype=float), empty
-        image = np.concatenate([np.asarray(f, dtype=int) for f in found])
-        ads = np.repeat(np.arange(len(points)), counts)
-        delta = points[ads] - self.tree.data[image]
-        return self.owner[image], np.linalg.norm(delta, axis=1), ads
+        owner, ads, distance = self.images.query_raw(adsorbate)
+        return owner, distance, ads
 
     def internal(
         self, adsorbate: np.ndarray
@@ -103,22 +134,37 @@ class _SubstrateBlock:
         """Return ``(i, j, d)`` of every adsorbate-adsorbate image pair."""
         # Wrapped points differ by less than one lattice vector per axis, the
         # bound the translation reach is sized for.
-        adsorbate = self.wrap(adsorbate)
-        delta = adsorbate[None, :, :] - adsorbate[:, None, :]
-        vectors = delta[None, :, :, :] + self.shifts[:, None, None, :]
+        wrapped = self.wrap(adsorbate)
+        shifts = self.shifts
+        if self.inverse is not None and len(wrapped):
+            center = wrapped.mean(axis=0)
+            radius = float(
+                np.linalg.norm(wrapped - center, axis=1).max()
+            )
+            keep = (
+                np.linalg.norm(shifts, axis=1)
+                <= self.cutoff + 2.0 * radius + 1e-9
+            )
+            shifts = shifts[keep]
+        delta = wrapped[None, :, :] - wrapped[:, None, :]
+        vectors = delta[None, :, :, :] + shifts[:, None, None, :]
         distance = np.linalg.norm(vectors, axis=-1)
-        zero = np.all(self.shifts == 0.0, axis=1)
         mask = distance < self.cutoff
-        eye = np.eye(len(adsorbate), dtype=bool)
-        mask[zero] &= ~eye
+        zero = np.all(shifts == 0.0, axis=1)
+        if np.any(zero):
+            eye = np.eye(len(wrapped), dtype=bool)
+            mask[zero] &= ~eye
         s, i, j = np.nonzero(mask)
         return i, j, distance[s, i, j]
 
 
 _BLOCKS: dict[tuple, _SubstrateBlock] = {}
+_SEEN: set[tuple] = set()
 
 
-def _block(atoms: Atoms, n_substrate: int, cutoff: float) -> _SubstrateBlock:
+def _block(
+    atoms: Atoms, n_substrate: int, cutoff: float
+) -> _SubstrateBlock | None:
     key = (
         np.ascontiguousarray(atoms.positions[:n_substrate]).tobytes(),
         np.asarray(atoms.numbers[:n_substrate], dtype=np.int64).tobytes(),
@@ -127,12 +173,31 @@ def _block(atoms: Atoms, n_substrate: int, cutoff: float) -> _SubstrateBlock:
         float(cutoff),
     )
     block = _BLOCKS.get(key)
-    if block is None:
-        if len(_BLOCKS) >= _CACHE_LIMIT:
-            _BLOCKS.clear()
-        block = _SubstrateBlock(atoms[:n_substrate], cutoff)
-        _BLOCKS[key] = block
+    if block is not None:
+        return block
+    # Build the block on the second sighting only: a substrate that moves in
+    # every structure (a relaxed one) then never pays for a tree.
+    if key not in _SEEN:
+        if len(_SEEN) >= 4 * _CACHE_LIMIT:
+            _SEEN.clear()
+        _SEEN.add(key)
+        return None
+    if len(_BLOCKS) >= _CACHE_LIMIT:
+        _BLOCKS.clear()
+    block = _SubstrateBlock(atoms[:n_substrate], cutoff)
+    _BLOCKS[key] = block
     return block
+
+
+def _full_rows(
+    atoms: Atoms, cutoff: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return directed rows of the full neighbour list, mapped to Z."""
+    i, j, distance = neighbor_list("ijd", atoms, cutoff=cutoff)
+    numbers = np.asarray(atoms.numbers, dtype=np.int64)
+    z_i = numbers[np.asarray(i, dtype=int)]
+    z_j = numbers[np.asarray(j, dtype=int)]
+    return z_i, z_j, np.asarray(distance, dtype=float)
 
 
 def pair_rows(
@@ -156,6 +221,8 @@ def pair_rows(
         atoms of every row and the row distances.
     """
     block = _block(atoms, n_substrate, cutoff)
+    if block is None:
+        return _full_rows(atoms, cutoff)
     numbers = np.asarray(atoms.numbers, dtype=np.int64)
     z_ads = numbers[n_substrate:]
     adsorbate = np.asarray(atoms.positions[n_substrate:], dtype=float)
@@ -168,3 +235,51 @@ def pair_rows(
     z_j = np.concatenate([block.z_j, z_cross, z_sub, z_ads[j]])
     distance = np.concatenate([block.distance, d_cross, d_cross, d_ads])
     return z_i, z_j, distance
+
+
+def sorted_payload(
+    atoms: Atoms,
+    cutoff: float,
+    n_substrate: int,
+    resolution: float,
+) -> bytes | None:
+    """Return the sorted little-endian row bytes of the split path.
+
+    Returns ``None`` when the substrate block is not cached yet, so the
+    caller falls back to the full neighbour-list path on the first sighting
+    while recording the substrate for later calls.
+    """
+    block = _block(atoms, n_substrate, cutoff)
+    if block is None:
+        return None
+    numbers = np.asarray(atoms.numbers, dtype=np.int64)
+    z_ads = numbers[n_substrate:]
+    adsorbate = np.asarray(atoms.positions[n_substrate:], dtype=float)
+
+    owner, d_cross, ads = block.cross(adsorbate)
+    z_sub = block.numbers[owner]
+    z_cross = z_ads[ads]
+    i, j, d_ads = block.internal(adsorbate)
+    extra_d = np.concatenate([d_cross, d_cross, d_ads])
+    extra_z_i = np.concatenate([z_sub, z_cross, z_ads[i]])
+    extra_z_j = np.concatenate([z_cross, z_sub, z_ads[j]])
+    extra_int = np.rint(extra_d / resolution).astype(np.int64)
+    extra_rows = np.column_stack([extra_z_i, extra_z_j, extra_int])
+    sub_rows, sub_keys = block.sorted_rows(resolution)
+    if len(extra_rows):
+        extra_order = np.lexsort(
+            (extra_rows[:, 2], extra_rows[:, 1], extra_rows[:, 0])
+        )
+        extra_rows = extra_rows[extra_order]
+    extra_keys = _pack_keys(extra_rows)
+    if sub_keys is not None and extra_keys is not None:
+        keys = np.concatenate([sub_keys, extra_keys])
+        keys = np.sort(keys, kind="stable")
+        return _unpack_bytes(keys)
+    all_rows = np.concatenate([sub_rows, extra_rows])
+    if len(all_rows):
+        order = np.lexsort(
+            (all_rows[:, 2], all_rows[:, 1], all_rows[:, 0])
+        )
+        all_rows = all_rows[order]
+    return all_rows.astype("<i8", copy=False).tobytes()

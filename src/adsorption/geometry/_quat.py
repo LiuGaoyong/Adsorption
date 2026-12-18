@@ -1,8 +1,22 @@
 """Array API compatible version of quaternion operations."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import numpy as np
-from graphatoms.arrayapi import Array, ArrayNamespace
-from graphatoms.arrayapi import get_namespace as array_namespace
+
+if TYPE_CHECKING:
+    from graphatoms.arrayapi import Array, ArrayNamespace
+
+
+def _namespace(*arrays: Any) -> Any:
+    """Return ``numpy`` for plain NumPy inputs, else resolve via Array API."""
+    if all(isinstance(array, np.ndarray) for array in arrays):
+        return np
+    from graphatoms.arrayapi import get_namespace  # noqa: PLC0415
+
+    return get_namespace(*arrays)
 
 
 def quaternion_apply(quaternion: Array, point: Array) -> Array:
@@ -17,7 +31,7 @@ def quaternion_apply(quaternion: Array, point: Array) -> Array:
     Returns:
         Array of rotated points of shape (..., 3).
     """
-    xp: ArrayNamespace = array_namespace(quaternion, point)
+    xp: ArrayNamespace = _namespace(quaternion, point)
 
     if point.shape[-1] != 3:
         raise ValueError(f"Points are not in 3D, {point.shape}.")
@@ -47,7 +61,7 @@ def standardize_quaternion(quaternions: Array) -> Array:
     Returns:
         Standardized quaternions as array of shape (..., 4).
     """
-    xp: ArrayNamespace = array_namespace(quaternions)
+    xp: ArrayNamespace = _namespace(quaternions)
     return xp.where(quaternions[..., 0:1] < 0, -quaternions, quaternions)
 
 
@@ -63,7 +77,7 @@ def quaternion_invert(quaternion: Array) -> Array:
     Returns:
         The inverse, an array of quaternions of shape (..., 4).
     """
-    xp: ArrayNamespace = array_namespace(quaternion)
+    xp: ArrayNamespace = _namespace(quaternion)
     scaling = xp.asarray([1, -1, -1, -1], device=quaternion.device)
     return quaternion * scaling
 
@@ -80,7 +94,7 @@ def quaternion_raw_multiply(a: Array, b: Array) -> Array:
     Returns:
         The product of a and b, an array of quaternions shape (..., 4).
     """
-    xp: ArrayNamespace = array_namespace(a, b)
+    xp: ArrayNamespace = _namespace(a, b)
 
     aw, ax, ay, az = xp.unstack(a, axis=-1)
     bw, bx, by, bz = xp.unstack(b, axis=-1)
@@ -91,14 +105,22 @@ def quaternion_raw_multiply(a: Array, b: Array) -> Array:
     return xp.stack((ow, ox, oy, oz), axis=-1)
 
 
-def random_quaternions(n: int, *, xp: ArrayNamespace | None = None) -> Array:
-    """Generate random quaternions representing rotations.
+def random_quaternions(
+    n: int,
+    *,
+    xp: ArrayNamespace | None = None,
+    rng: np.random.Generator | None = None,
+) -> Array:
+    """Generate Haar-uniform random quaternions representing rotations.
 
-    i.e. versors with nonnegative real part.
+    i.e. versors with nonnegative real part. Normalised standard Gaussian
+    four-vectors are uniform on the unit 3-sphere ``S^3`` and therefore
+    induce the Haar measure on ``SO(3)``.
 
     Args:
         n: Number of quaternions in a batch to return.
         xp: Array namespace (optional, uses numpy if not provided).
+        rng: Optional ``numpy.random.Generator``; a fresh one when ``None``.
 
     Returns:
         Quaternions as array of shape (N, 4).
@@ -107,10 +129,12 @@ def random_quaternions(n: int, *, xp: ArrayNamespace | None = None) -> Array:
         xp = np
     assert xp is not None
 
-    # Generate random quaternions
-    o = np.random.rand(n, 4)
-    s = np.sum(o * o, axis=1)
-    o = o / _copysign(np.sqrt(s), o[:, 0])[:, None]
+    generator = np.random.default_rng() if rng is None else rng
+    o = generator.standard_normal((int(n), 4)).astype(float, copy=False)
+    norms = np.linalg.norm(o, axis=1, keepdims=True)
+    norms = np.where(norms > 1e-12, norms, 1.0)
+    o = o / norms
+    o[o[:, 0] < 0] *= -1.0
     return xp.asarray(o, dtype=float)
 
 
@@ -128,7 +152,8 @@ def _copysign(a: Array, b: Array) -> Array:
     Returns:
         Array of the same shape as a with the signs of b.
     """
-    xp: ArrayNamespace = array_namespace(a, b)
+    xp: ArrayNamespace = _namespace(a, b)
 
     signs_differ = (a < 0) != (b < 0)
     return xp.where(signs_differ, -a, a)
+

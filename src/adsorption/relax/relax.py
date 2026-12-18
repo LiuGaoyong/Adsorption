@@ -43,6 +43,7 @@ from ase.constraints import FixAtoms
 from ase.io import read, write
 
 from adsorption._engines import (
+    DEFAULT_THREAD_ENV,
     limit_threads,
     ray_available,
     resolve_engine,
@@ -65,15 +66,12 @@ ENGINES = ("auto", "serial", "joblib", "ray")
 """Parallel engines of :func:`run_relax`."""
 
 _INFLIGHT_FACTOR = 4
-"""Frames in flight per Ray actor; also the size of the reorder buffer."""
+"""Frames in flight per Ray actor."""
 
-_THREAD_ENV = (
-    "OMP_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-)
+_REORDER_FACTOR = 8
+"""Minimum reorder-buffer slots per Ray actor for relaxation results."""
+
+_THREAD_ENV = DEFAULT_THREAD_ENV
 
 
 @dataclass(frozen=True)
@@ -237,6 +235,7 @@ def _minimize(
 
 
 _LJ_CALCULATOR: Any = None
+_LJ_EVALUATOR: Any = None
 
 
 def _lj_calculator() -> Any:
@@ -249,6 +248,18 @@ def _lj_calculator() -> Any:
 
         _LJ_CALCULATOR = ArrayFFCalculator("lj")
     return _LJ_CALCULATOR
+
+
+def _lj_rigid_evaluator() -> Any:
+    """Return the process-local rigid-substrate LJ evaluator."""
+    global _LJ_EVALUATOR  # noqa: PLW0603 - one evaluator per process
+    if _LJ_EVALUATOR is None:
+        from adsorption.filters.lennardjones import (  # noqa: PLC0415
+            RigidSubstrateLJ,
+        )
+
+        _LJ_EVALUATOR = RigidSubstrateLJ()
+    return _LJ_EVALUATOR
 
 
 def lj_prerelax(
@@ -275,6 +286,9 @@ def lj_prerelax(
         ``lj_seconds`` and ``lj_shift``, the largest displacement of an
         adsorbate atom in Angstrom.
     """
+    from adsorption.filters.lennardjones import (  # noqa: PLC0415
+        RigidSubstrateLJCalculator,
+    )
     from adsorption.filters.rigid import FixRigidBody  # noqa: PLC0415
 
     n_substrate = int(n_substrate)
@@ -285,7 +299,7 @@ def lj_prerelax(
         body = np.arange(n_substrate, len(work))
         constraints.append(FixRigidBody(body, work.positions[n_substrate:]))
     work.constraints = constraints
-    work.calc = _lj_calculator()
+    work.calc = RigidSubstrateLJCalculator(_lj_rigid_evaluator(), n_substrate)
     started = time.perf_counter()
     optimizer = _optimizer_class(settings.lj_optimizer)(work, logfile=None)
     optimizer.run(
@@ -388,15 +402,19 @@ def _n_substrate(atoms: Atoms, override: int | None) -> int:
 
 
 def _jsonable(value: Any) -> Any:
-    """Convert numpy scalars and arrays into plain JSON values."""
-    if isinstance(value, np.generic):
-        return value.item()
+    """Convert NumPy, Path and non-finite values into strict JSON values."""
     if isinstance(value, np.ndarray):
-        return value.tolist()
+        return _jsonable(value.tolist())
+    if isinstance(value, np.generic):
+        value = value.item()
     if isinstance(value, Mapping):
         return {str(key): _jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_jsonable(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, float) and not np.isfinite(value):
+        return str(value)
     return value
 
 
@@ -451,6 +469,38 @@ def _relax_frame(
         info[ENERGY_KEY] = float(record["energy"])
     relaxed.info = info
     return relaxed, record
+
+
+def _relax_indexed(
+    index: int,
+    atoms: Atoms,
+    n_substrate: int,
+    settings: RelaxSettings,
+    threads: int,
+) -> tuple[int, Atoms, dict[str, Any]]:
+    """Relax one frame and return it with its input index."""
+    relaxed, record = _relax_frame(atoms, n_substrate, settings, threads)
+    return int(index), relaxed, record
+
+
+def _relax_reference_job(
+    kind: str,
+    atoms: Atoms,
+    settings: RelaxSettings,
+    threads: int = 0,
+) -> float:
+    """Relax one reference fragment (substrate or molecule) to its energy."""
+    _set_threads(int(threads))
+    calculator = build_calculator(
+        settings.calculator, settings.calculator_options
+    )
+    work = atoms.copy()
+    if kind == "substrate":
+        fixed = fixed_substrate_indices(work, len(work), settings)
+        work.constraints = [FixAtoms(indices=fixed)] if len(fixed) else []
+    else:
+        work.constraints = []
+    return float(_minimize(work, calculator, settings)["energy"])
 
 
 class _RelaxActor:
@@ -510,6 +560,20 @@ class _RelaxActor:
         relaxed, record = self.relax(atoms, n_substrate)
         return int(index), relaxed, record
 
+    def relax_reference(
+        self,
+        ordinal: int,
+        key: Any,
+        kind: str,
+        atoms: Atoms,
+    ) -> tuple[int, Any, float]:
+        """Relax one isolated reference fragment inside the actor."""
+        return (
+            int(ordinal),
+            key,
+            _relax_reference_job(kind, atoms, self._settings, 0),
+        )
+
 
 def _ray_available() -> bool:
     """Return whether the optional Ray dependency can be imported."""
@@ -553,15 +617,38 @@ def _iter_joblib(
     workers: int,
     threads: int,
 ) -> Iterator[tuple[Atoms, dict[str, Any]]]:
-    """Yield the results of joblib workers, in input order."""
+    """Yield the results of joblib workers, in input order.
+
+    One persistent ``Parallel`` call runs the whole frame sequence without
+    per-batch barriers. Tasks are returned unordered so fast frames keep
+    workers busy behind a long tail; results are reordered here so output
+    stays in frame order and calculator caching persists in each worker.
+    """
     from joblib import Parallel, delayed  # noqa: PLC0415
 
-    batch = max(int(workers) * 4, 1)
-    for offset in range(0, len(items), batch):
-        yield from Parallel(n_jobs=int(workers))(
-            delayed(_relax_frame)(atoms, size, settings, threads)
-            for atoms, size in items[offset : offset + batch]
-        )
+    count = len(items)
+    if count == 0:
+        return
+    iterator = Parallel(
+        n_jobs=int(workers),
+        initializer=_set_threads,
+        initargs=(int(threads),),
+        return_as="generator_unordered",
+        pre_dispatch=2 * max(1, int(workers)),
+        batch_size=1,
+    )(
+        delayed(_relax_indexed)(index, atoms, size, settings, threads)
+        for index, (atoms, size) in enumerate(items)
+    )
+    buffer: dict[int, tuple[Atoms, dict[str, Any]]] = {}
+    next_index = 0
+    for index, relaxed, record in iterator:
+        buffer[int(index)] = (relaxed, record)
+        while next_index in buffer:
+            yield buffer.pop(next_index)
+            next_index += 1
+    for index in sorted(buffer):
+        yield buffer.pop(index)
 
 
 def _iter_ray(
@@ -571,6 +658,10 @@ def _iter_ray(
     cpus_per_actor: int,
     address: str | None,
     info: dict[str, Any],
+    *,
+    gpus_per_actor: float = 0.0,
+    reference_jobs: Sequence[tuple[Any, str, Atoms]] = (),
+    reference_results: dict[Any, float] | None = None,
 ) -> Iterator[tuple[Atoms, dict[str, Any]]]:
     """Yield the results of a Ray actor pool, in input order.
 
@@ -578,15 +669,14 @@ def _iter_ray(
     so the pool has exactly ``workers`` actors. When an existing cluster is
     used (``address``, or Ray already initialised), the pool is clamped to
     the CPUs the cluster advertises. Every actor reserves ``cpus_per_actor``
-    CPUs and uses as many Torch threads.
+    CPUs (and ``gpus_per_actor`` GPUs when positive) and uses as many Torch
+    threads.
 
     Results are taken from the pool as they complete and put back in input
-    order here. ``ActorPool.map`` would do that too, but it hands an actor
-    its next frame only when the result of its previous one has been
-    consumed, in order: one long relaxation then idles every actor that
-    finishes after it. The number of frames in flight is bounded by
-    ``_INFLIGHT_FACTOR`` times the actor count, which also bounds the
-    reorder buffer.
+    order here. The number of frames in flight is bounded by
+    ``_INFLIGHT_FACTOR`` times the actor count; the reorder buffer has its
+    own independent, larger limit so a single slow frame does not stall the
+    other actors.
 
     Args:
         items: ``(structure, n_substrate)`` pairs.
@@ -594,7 +684,12 @@ def _iter_ray(
         workers: Desired number of actors.
         cpus_per_actor: CPUs reserved by one actor.
         address: Ray cluster address, or ``None`` for a local instance.
-        info: Filled with the realised ``n_actors`` and ``cpus_per_actor``.
+        info: Filled with the realised ``n_actors``, ``cpus_per_actor`` and
+            ``gpus_per_actor``.
+        gpus_per_actor: GPUs reserved by one actor.
+        reference_jobs: Optional ``(key, kind, atoms)`` reference fragments
+            relaxed on the same actors before the frames.
+        reference_results: Receives ``{key: energy}`` for each reference job.
 
     Yields:
         tuple[Atoms, dict[str, Any]]: The relaxed structure and its record.
@@ -603,27 +698,74 @@ def _iter_ray(
     from ray.util import ActorPool  # noqa: PLC0415
 
     cpus = max(1, int(cpus_per_actor))
+    gpus = max(0.0, float(gpus_per_actor))
     started_here = not ray.is_initialized()
     actors: list[Any] = []
     try:
         if started_here:
-            start_ray(ray, address, max(1, int(workers)) * cpus)
+            start_ray(
+                ray,
+                address,
+                max(1, int(workers)) * cpus,
+                worker_env={name: str(cpus) for name in _THREAD_ENV},
+            )
         total = int(ray.cluster_resources().get("CPU", 0.0))
         if total < cpus:
             cpus = max(1, total)
-        count = max(1, min(int(workers), total // cpus, len(items)))
-        info.update({"n_actors": count, "cpus_per_actor": cpus})
-        remote = ray.remote(num_cpus=cpus)(_RelaxActor)
+        n_frames = len(items) if items else max(1, len(reference_jobs))
+        count = max(1, min(int(workers), total // cpus, n_frames))
+        info.update(
+            {
+                "n_actors": count,
+                "cpus_per_actor": cpus,
+                "gpus_per_actor": gpus if gpus > 0.0 else None,
+            }
+        )
+        if gpus > 0.0:
+            remote = ray.remote(num_cpus=cpus, num_gpus=gpus)(_RelaxActor)
+        else:
+            remote = ray.remote(num_cpus=cpus)(_RelaxActor)
         actors = [remote.remote(settings, cpus) for _ in range(count)]
         pool = ActorPool(actors)
         window = _INFLIGHT_FACTOR * count
+        if reference_jobs and reference_results is not None:
+            ref_queue = iter(enumerate(reference_jobs))
+            ref_pending = 0
+            ref_exhausted = False
+            ref_total = len(reference_jobs)
+            ref_received = 0
+
+            def submit_reference(actor: Any, item: Any) -> Any:
+                ordinal, (key, kind, atoms) = item
+                return actor.relax_reference.remote(
+                    ordinal, key, kind, atoms
+                )
+
+            while ref_received < ref_total:
+                while not ref_exhausted and ref_pending < window:
+                    try:
+                        item = next(ref_queue)
+                    except StopIteration:
+                        ref_exhausted = True
+                        break
+                    pool.submit(submit_reference, item)
+                    ref_pending += 1
+                _, key, energy = pool.get_next_unordered()
+                ref_pending -= 1
+                ref_received += 1
+                reference_results[key] = float(energy)
+        buffer_limit = max(512, _REORDER_FACTOR * count)
         queue = iter(enumerate(items))
         buffer: dict[int, tuple[Atoms, dict[str, Any]]] = {}
         pending = 0
         next_index = 0
         exhausted = False
         while True:
-            while not exhausted and pending < window and len(buffer) < window:
+            while (
+                not exhausted
+                and pending < window
+                and len(buffer) < buffer_limit
+            ):
                 try:
                     index, (atoms, size) = next(queue)
                 except StopIteration:
@@ -642,6 +784,8 @@ def _iter_ray(
             while next_index in buffer:
                 yield buffer.pop(next_index)
                 next_index += 1
+        for index in sorted(buffer):
+            yield buffer.pop(index)
     finally:
         for actor in actors:
             ray.kill(actor)
@@ -656,6 +800,51 @@ def _fragment_key(atoms: Atoms) -> str:
     digest.update(np.round(atoms.positions, 6).astype(np.float64).tobytes())
     digest.update(np.round(atoms.cell.array, 6).astype(np.float64).tobytes())
     return digest.hexdigest()[:16]
+
+
+def _reference_plan(
+    frames: Sequence[Atoms],
+    n_substrate: int | None,
+) -> tuple[dict[str, Atoms], dict[tuple[str, str], Atoms]]:
+    """Collect the unique substrate and conformer reference structures."""
+    substrates: dict[str, Atoms] = {}
+    conformers: dict[tuple[str, str], Atoms] = {}
+    for atoms in frames:
+        size = _n_substrate(atoms, n_substrate)
+        substrate = atoms[:size]
+        sub_key = _fragment_key(substrate)
+        if sub_key not in substrates:
+            substrates[sub_key] = substrate
+        molecule = atoms[size:]
+        # The conformer index restarts with every placement campaign, so it
+        # only identifies a molecule together with its composition.
+        conf_key = (
+            molecule.get_chemical_formula(),
+            str(atoms.info.get("conformer", 0)),
+        )
+        if conf_key not in conformers:
+            conformers[conf_key] = molecule
+    return substrates, conformers
+
+
+def _assemble_references(
+    substrates: Mapping[str, float],
+    conformers: Mapping[tuple[str, str], float],
+) -> dict[str, Any]:
+    """Assemble the reference-energy mapping of one run."""
+    lowest: dict[str, float] = {}
+    for (formula, _), energy in conformers.items():
+        lowest[formula] = min(energy, lowest.get(formula, energy))
+    single = len(lowest) == 1
+    return {
+        "substrate": dict(substrates),
+        "adsorbate": {
+            (conformer if single else f"{formula}:{conformer}"): energy
+            for (formula, conformer), energy in conformers.items()
+        },
+        "adsorbate_min": min(lowest.values()) if single else None,
+        "adsorbate_min_by_formula": lowest,
+    }
 
 
 def reference_energies(
@@ -684,48 +873,74 @@ def reference_energies(
         ``adsorbate_min`` (that energy when the frames hold one adsorbate,
         otherwise ``None``).
     """
-    calculator = build_calculator(
-        settings.calculator, settings.calculator_options
+    substrates, conformers = _reference_plan(frames, n_substrate)
+    sub_energies = {
+        key: _relax_reference_job("substrate", atoms, settings, 0)
+        for key, atoms in substrates.items()
+    }
+    conf_energies = {
+        key: _relax_reference_job("molecule", atoms, settings, 0)
+        for key, atoms in conformers.items()
+    }
+    return _assemble_references(sub_energies, conf_energies)
+
+
+def _reference_jobs(
+    substrates: Mapping[str, Atoms],
+    conformers: Mapping[tuple[str, str], Atoms],
+) -> list[tuple[Any, str, Atoms]]:
+    """List ``(unique_key, kind, atoms)`` jobs for reference relaxation."""
+    jobs: list[tuple[Any, str, Atoms]] = [
+        (("substrate", key), "substrate", atoms)
+        for key, atoms in substrates.items()
+    ]
+    jobs.extend(
+        (("adsorbate", key), "molecule", atoms)
+        for key, atoms in conformers.items()
     )
-    substrates: dict[str, float] = {}
-    # The conformer index restarts with every placement campaign, so it only
-    # identifies a molecule together with its composition: frames of several
-    # adsorbates must not share the reference of the first one.
-    conformers: dict[tuple[str, str], float] = {}
-    for atoms in frames:
-        size = _n_substrate(atoms, n_substrate)
-        substrate = atoms[:size]
-        key = _fragment_key(substrate)
-        if key not in substrates:
-            fixed = fixed_substrate_indices(substrate, size, settings)
-            substrate.constraints = (
-                [FixAtoms(indices=fixed)] if len(fixed) else []
-            )
-            substrates[key] = _minimize(substrate, calculator, settings)[
-                "energy"
-            ]
-        molecule = atoms[size:]
-        key = (
-            molecule.get_chemical_formula(),
-            str(atoms.info.get("conformer", 0)),
-        )
-        if key not in conformers:
-            molecule.constraints = []
-            conformers[key] = _minimize(molecule, calculator, settings)[
-                "energy"
-            ]
-    lowest: dict[str, float] = {}
-    for (formula, _), energy in conformers.items():
-        lowest[formula] = min(energy, lowest.get(formula, energy))
-    single = len(lowest) == 1
+    return jobs
+
+
+def _resolve_references(
+    reference_results: Mapping[Any, float],
+    plan: tuple[dict[str, Atoms], dict[tuple[str, str], Atoms]],
+) -> dict[str, Any]:
+    """Assemble reference energies from keyed parallel results."""
+    substrates, conformers = plan
+    sub_energies = {
+        key: float(reference_results[("substrate", key)])
+        for key in substrates
+    }
+    conf_energies = {
+        key: float(reference_results[("adsorbate", key)])
+        for key in conformers
+    }
+    return _assemble_references(sub_energies, conf_energies)
+
+
+def _parallel_references_joblib(
+    jobs: Sequence[tuple[Any, str, Atoms]],
+    settings: RelaxSettings,
+    workers: int,
+    threads: int,
+) -> dict[Any, float]:
+    """Relax reference fragments with joblib workers."""
+    from joblib import Parallel, delayed  # noqa: PLC0415
+
+    if not jobs:
+        return {}
+    energies = Parallel(
+        n_jobs=int(workers),
+        initializer=_set_threads,
+        initargs=(int(threads),),
+        batch_size=1,
+    )(
+        delayed(_relax_reference_job)(kind, atoms, settings, threads)
+        for _, kind, atoms in jobs
+    )
     return {
-        "substrate": substrates,
-        "adsorbate": {
-            (conformer if single else f"{formula}:{conformer}"): energy
-            for (formula, conformer), energy in conformers.items()
-        },
-        "adsorbate_min": min(lowest.values()) if single else None,
-        "adsorbate_min_by_formula": lowest,
+        key: float(energy)
+        for (key, _, _), energy in zip(jobs, energies, strict=True)
     }
 
 
@@ -753,6 +968,7 @@ def run_relax(
     threads_per_worker: int = 0,
     engine: str = "auto",
     cpus_per_actor: int | None = None,
+    gpus_per_actor: float = 0.0,
     ray_address: str | None = None,
     resume: bool = True,
     n_substrate: int | None = None,
@@ -776,6 +992,7 @@ def run_relax(
             installed and joblib when it is not.
         cpus_per_actor: CPUs reserved by every Ray actor, which is also its
             Torch thread budget. Defaults to ``threads_per_worker``, or one.
+        gpus_per_actor: GPUs reserved by every Ray actor (default ``0``).
         ray_address: Address of a running Ray cluster; ``None`` starts a
             local instance with ``n_jobs * cpus_per_actor`` CPUs.
         resume: Skip the frames already recorded in ``relax.jsonl``; when
@@ -803,6 +1020,9 @@ def run_relax(
             f"Invalid frame interval [{first}, {last}) for {len(frames)} "
             "frames."
         )
+    gpus = float(gpus_per_actor)
+    if not np.isfinite(gpus) or gpus < 0.0:
+        raise ValueError(f"gpus_per_actor must be non-negative, got {gpus}.")
     out_dir = Path(out).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     records_path = out_dir / "relax.jsonl"
@@ -819,28 +1039,68 @@ def run_relax(
     threads = int(threads_per_worker) or (1 if resolved != "serial" else 0)
     cpus = int(cpus_per_actor) if cpus_per_actor else max(threads, 1)
 
+    reference_plan: (
+        tuple[dict[str, Atoms], dict[tuple[str, str], Atoms]] | None
+    ) = None
+    reference_jobs: list[tuple[Any, str, Atoms]] = []
+    ray_reference_results: dict[Any, float] = {}
     if reference:
-        # The references are relaxed in this process. Torch would otherwise
-        # take every CPU of the node for these small structures, which is
-        # far slower than the budget of one worker.
-        _set_threads(cpus if resolved == "ray" else threads)
-        references = reference_energies(
+        reference_plan = _reference_plan(
             [frames[index] for index in range(first, last)],
-            settings,
             n_substrate,
         )
-        (out_dir / "references.json").write_text(
-            json.dumps(references, indent=2) + "\n", encoding="utf-8"
-        )
+        sub_atoms, conf_atoms = reference_plan
+        if resolved == "serial":
+            _set_threads(0)
+            references = _assemble_references(
+                {
+                    key: _relax_reference_job("substrate", atoms, settings, 0)
+                    for key, atoms in sub_atoms.items()
+                },
+                {
+                    key: _relax_reference_job("molecule", atoms, settings, 0)
+                    for key, atoms in conf_atoms.items()
+                },
+            )
+            (out_dir / "references.json").write_text(
+                json.dumps(references, indent=2) + "\n", encoding="utf-8"
+            )
+        elif resolved == "joblib":
+            jobs = _reference_jobs(sub_atoms, conf_atoms)
+            ref_map = _parallel_references_joblib(
+                jobs, settings, workers, threads
+            )
+            (out_dir / "references.json").write_text(
+                json.dumps(
+                    _resolve_references(ref_map, reference_plan),
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        else:
+            reference_jobs = _reference_jobs(sub_atoms, conf_atoms)
 
     items = [(frames[index], sizes[index]) for index in todo]
-    pool_info: dict[str, Any] = {"n_actors": 0, "cpus_per_actor": None}
-    if not items:
-        results: Iterable[tuple[Atoms, dict[str, Any]]] = ()
-    elif resolved == "ray":
-        results = _iter_ray(
-            items, settings, workers, cpus, ray_address, pool_info
+    pool_info: dict[str, Any] = {
+        "n_actors": 0,
+        "cpus_per_actor": None,
+        "gpus_per_actor": None,
+    }
+    if resolved == "ray" and (items or reference_jobs):
+        results: Iterable[tuple[Atoms, dict[str, Any]]] = _iter_ray(
+            items,
+            settings,
+            workers,
+            cpus,
+            ray_address,
+            pool_info,
+            gpus_per_actor=gpus,
+            reference_jobs=reference_jobs,
+            reference_results=ray_reference_results,
         )
+    elif not items:
+        results = ()
     elif resolved == "joblib":
         results = _iter_joblib(items, settings, workers, threads)
     else:
@@ -851,15 +1111,26 @@ def run_relax(
     started = time.perf_counter()
     counts: dict[str, int] = {}
     n_unconverged = 0
-    with records_path.open("a", encoding="utf-8") as stream:
+    with (
+        records_path.open("a", encoding="utf-8") as stream,
+        structures_path.open("a", encoding="utf-8") as xyz_stream,
+    ):
         # Results arrive in frame order and are written one by one, so an
         # interrupted run keeps everything that finished.
         for relaxed, record in results:
-            write(str(structures_path), relaxed, format="extxyz", append=True)
+            write(xyz_stream, relaxed, format="extxyz", append=True)
+            xyz_stream.flush()
             stream.write(json.dumps(_jsonable(record)) + "\n")
             stream.flush()
             counts[record["label"]] = counts.get(record["label"], 0) + 1
             n_unconverged += int(not record["converged"])
+    if reference and resolved == "ray" and reference_plan is not None:
+        references = _resolve_references(
+            ray_reference_results, reference_plan
+        )
+        (out_dir / "references.json").write_text(
+            json.dumps(references, indent=2) + "\n", encoding="utf-8"
+        )
     summary = {
         "inputs": [str(path) for path in inputs],
         "n_frames": len(frames),
@@ -874,6 +1145,7 @@ def run_relax(
         "engine": resolved,
         "n_actors": pool_info["n_actors"],
         "cpus_per_actor": pool_info["cpus_per_actor"],
+        "gpus_per_actor": pool_info["gpus_per_actor"],
         "settings": settings.signature(),
         "records": str(records_path),
         "structures": str(structures_path),

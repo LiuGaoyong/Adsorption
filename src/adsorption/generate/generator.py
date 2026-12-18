@@ -63,7 +63,6 @@ from adsorption.geometry.contact import (
     adaptive_environment,
     pair_floor,
 )
-from adsorption.geometry.distance import distance_array
 from adsorption.geometry.placement import Anchor, ResolvedAnchor
 from adsorption.geometry.quaternion import apply_quaternion
 from adsorption.geometry.rotation_sets import RotationSet
@@ -252,6 +251,65 @@ class AdsorptionConfigurationGenerator(
         self._adaptive_low: dict[
             tuple[int, int], tuple[np.ndarray, float, np.ndarray]
         ] = {}
+        self._static_templates: dict[int, dict[str, Any]] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop lazy build caches so pickling stays small for workers."""
+        state = dict(self.__dict__)
+        state["_templates"] = {}
+        state["_rotated"] = {}
+        state["_environments"] = {}
+        state["_adaptive_low"] = {}
+        state["_static_templates"] = {}
+        return state
+
+    def _static_meta(self, position: int) -> dict[str, Any]:
+        """Return the cached per-component provenance fields."""
+        cached = self._static_templates.get(position)
+        if cached is None:
+            component = self._components[position]
+            bound: BoundAdsorbate = component.adsorbate
+            cached = {
+                "kind": "adsorption",
+                "site": int(component.site_index),
+                "site_core": [
+                    int(value) for value in component.site.core_indices
+                ],
+                "site_center": [
+                    float(value)
+                    for value in np.asarray(component.site.center)
+                ],
+                "conformer": int(component.conformer),
+                "conformer_label": bound.rigid.label,
+                "n_substrate": int(len(self.substrate)),
+                "n_oa": int(component.n_oa),
+                "n_rot": int(component.n_rot),
+                "n_d": int(component.n_d),
+            }
+            self._static_templates[position] = cached
+        return cached
+
+    @staticmethod
+    def _clone_with_adsorbate(
+        template: Atoms, n_substrate: int, ads_positions: np.ndarray
+    ) -> Atoms:
+        """Clone ``template`` with new adsorbate positions."""
+        if (
+            set(template.arrays) == {"numbers", "positions"}
+            and not template.constraints
+            and not template.info
+        ):
+            coords = template.positions.copy()
+            coords[n_substrate:] = ads_positions
+            return Atoms(
+                numbers=template.numbers,
+                positions=coords,
+                cell=template.cell,
+                pbc=template.pbc,
+            )
+        structure = template.copy()
+        structure.positions[n_substrate:] = ads_positions
+        return structure
 
     def _template(self, position: int) -> Atoms:
         """Return the cached substrate-plus-adsorbate template."""
@@ -374,7 +432,11 @@ class AdsorptionConfigurationGenerator(
         """
         if low >= high:
             return float(low)
-        return float(distance_array(low, high, n=int(n_d))[int(k) - 1])
+        count = int(n_d)
+        if count == 1:
+            return float(low)
+        derived = (float(high) - float(low)) / float(count - 1)
+        return float(low) + derived * float(int(k) - 1)
 
     @staticmethod
     def _resolve_inputs(
@@ -475,29 +537,18 @@ class AdsorptionConfigurationGenerator(
         target = np.asarray(component.site.center, dtype=float) + (
             distance * direction
         )
-        structure = self._template(position).copy()
         n_substrate = len(self.substrate)
-        structure.positions[n_substrate:] = target + self._rotated_body(
-            position, j
+        rotated = self._rotated_body(position, j)
+        structure = self._clone_with_adsorbate(
+            self._template(position), n_substrate, target + rotated
         )
         meta: dict[str, Any] = {
-            "kind": "adsorption",
-            "site": int(component.site_index),
-            "site_core": [int(value) for value in component.site.core_indices],
-            "site_center": [
-                float(value) for value in np.asarray(component.site.center)
-            ],
-            "conformer": int(component.conformer),
-            "conformer_label": bound.rigid.label,
+            **self._static_meta(position),
             "i": int(i),
             "i_grid": int(bound.direction_indices[i - 1]),
             "j": int(j),
             "k": int(k),
             "distance": distance,
-            "n_substrate": int(len(self.substrate)),
-            "n_oa": int(component.n_oa),
-            "n_rot": int(component.n_rot),
-            "n_d": int(component.n_d),
             **adaptive,
         }
         return Trial(

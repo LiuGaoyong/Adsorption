@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -387,6 +388,98 @@ def test_storage_policy_accepted_only_and_adsorbate(tmp_path: Path) -> None:
         assert len(rows) == 2
         first = rows[0].toatoms()
         assert len(first) == 2  # the CO adsorbate only
-        assert rows[0].key_value_pairs["n_substrate"] == \
-            rows[0].key_value_pairs["n_substrate"]
+        assert rows[0].key_value_pairs["n_substrate"] == 8
         assert "index" in rows[0].key_value_pairs
+
+
+def test_global_dedup_local_bliss_respects_tau_f() -> None:
+    """The parallel basin pass honors local-BLISS fingerprint tolerance."""
+    from adsorption.dedup import BASIN_FINGERPRINT_META_KEY, BasinDeduplicator
+
+    stage = BasinDeduplicator(
+        method="local_bliss", e_tol=0.05, tau_f=0.1
+    )
+    dedup = _run._GlobalDedup([stage])
+    assert dedup is not None
+
+    def payload(index: int, fp: list[float]) -> dict[str, Any]:
+        return {
+            "index": index,
+            "meta": {
+                "basin_key": "motif",
+                "motif_key": "motif",
+                "relaxed_energy": -1.0,
+                BASIN_FINGERPRINT_META_KEY: fp,
+            },
+            "first_failed": None,
+            "verdicts": [
+                {
+                    "filter": "BasinDeduplicator",
+                    "accepted": True,
+                    "value": -1.0,
+                    "reason": "unique",
+                    "detail": None,
+                }
+            ],
+        }
+
+    assert dedup.apply(payload(1, [0.0, 0.0])) is False
+    # Same key and energy, fingerprint within tau_f -> duplicate.
+    assert dedup.apply(payload(2, [0.05, 0.05])) is True
+    # Same key and energy, fingerprint outside tau_f -> distinct basin.
+    assert dedup.apply(payload(3, [0.30, 0.0])) is False
+    assert dedup.apply(payload(4, [0.35, 0.05])) is True
+    assert dedup.n_duplicates == 2
+
+
+def test_interval_batch_strips_transient_fingerprint(tmp_path: Path) -> None:
+    """Worker payloads keep the fingerprint for dedup but drop it on write."""
+    import io
+
+    from adsorption.dedup import BASIN_FINGERPRINT_META_KEY
+    from adsorption.runner.engines import _IntervalBatch, _consume_batch
+    from adsorption.runner.storage import _Storage
+
+    class _Db:
+        def __init__(self) -> None:
+            self.rows: list[dict[str, Any]] = []
+
+        def write(self, atoms: Atoms, key_value_pairs: dict[str, Any]) -> None:
+            self.rows.append(key_value_pairs)
+
+    payload = {
+        "index": 7,
+        "meta": {
+            "basin_key": "k",
+            BASIN_FINGERPRINT_META_KEY: [0.1, 0.2],
+        },
+        "first_failed": None,
+        "verdicts": [],
+    }
+    batch = _IntervalBatch(
+        start=7,
+        stop=7,
+        total=1,
+        accepted=1,
+        first_failed={},
+        payloads=[payload],
+        rows=[],
+    )
+    stream = io.StringIO()
+    database = _Db()
+    totals: dict[str, Any] = {
+        "total": 0,
+        "accepted": 0,
+        "first_failed": Counter(),
+        "n_duplicates_global": 0,
+    }
+    _consume_batch(
+        batch,
+        storage=_Storage(),
+        records_stream=stream,
+        database=database,
+        dedup=None,
+        totals=totals,
+    )
+    written = json.loads(stream.getvalue())
+    assert BASIN_FINGERPRINT_META_KEY not in written["meta"]

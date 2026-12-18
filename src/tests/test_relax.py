@@ -205,8 +205,8 @@ def test_run_relax_writes_resumes_and_feeds_recall(tmp_path) -> None:
     assert (tmp_path / "analysis" / "recall.csv").exists()
 
 
-def _engine_energies(tmp_path, engine: str) -> list[float]:
-    """Relax four frames with one engine and return their energies."""
+def _engine_energies(tmp_path, engine: str) -> tuple[list[float], dict]:
+    """Relax four frames with one engine and return energies and references."""
     frames = []
     for index, shift in enumerate((0.0, 0.2, 0.4, 1.28)):
         atoms, _ = slab_with_co(shift=shift)
@@ -222,6 +222,7 @@ def _engine_energies(tmp_path, engine: str) -> list[float]:
         n_jobs=2,
         engine=engine,
         cpus_per_actor=1,
+        reference=True,
     )
     assert summary["engine"] == engine
     if engine == "ray":
@@ -229,13 +230,35 @@ def _engine_energies(tmp_path, engine: str) -> list[float]:
         assert summary["cpus_per_actor"] == 1
     relaxed = load_run(tmp_path / engine)
     assert [atoms.info["frame"] for atoms in relaxed] == [0, 1, 2, 3]
-    return [atoms.info[ENERGY_KEY] for atoms in relaxed]
+    references = json.loads(
+        (tmp_path / engine / "references.json").read_text()
+    )
+    return [atoms.info[ENERGY_KEY] for atoms in relaxed], references
+
+
+def _assert_references_close(left: dict, right: dict) -> None:
+    """Assert two reference-energy records agree numerically."""
+    assert set(left["substrate"]) == set(right["substrate"])
+    for key in left["substrate"]:
+        assert left["substrate"][key] == pytest.approx(
+            right["substrate"][key], abs=1e-8
+        )
+    assert set(left["adsorbate"]) == set(right["adsorbate"])
+    for key in left["adsorbate"]:
+        assert left["adsorbate"][key] == pytest.approx(
+            right["adsorbate"][key], abs=1e-8
+        )
+    assert left["adsorbate_min"] == pytest.approx(
+        right["adsorbate_min"], abs=1e-8
+    )
 
 
 def test_joblib_matches_serial(tmp_path) -> None:
     """Joblib workers give the serial records, in frame order."""
-    serial = _engine_energies(tmp_path, "serial")
-    assert np.allclose(_engine_energies(tmp_path, "joblib"), serial, atol=1e-8)
+    serial, serial_refs = _engine_energies(tmp_path, "serial")
+    parallel, parallel_refs = _engine_energies(tmp_path, "joblib")
+    assert np.allclose(parallel, serial, atol=1e-8)
+    _assert_references_close(serial_refs, parallel_refs)
 
 
 # Ray leaves log files of its helper processes open at shutdown, which the
@@ -245,8 +268,10 @@ def test_ray_matches_serial(tmp_path) -> None:
     """Ray actors give the serial records, in frame order."""
     if not _ray_available():
         pytest.skip("ray is not installed")
-    serial = _engine_energies(tmp_path, "serial")
-    assert np.allclose(_engine_energies(tmp_path, "ray"), serial, atol=1e-8)
+    serial, serial_refs = _engine_energies(tmp_path, "serial")
+    parallel, parallel_refs = _engine_energies(tmp_path, "ray")
+    assert np.allclose(parallel, serial, atol=1e-8)
+    _assert_references_close(serial_refs, parallel_refs)
 
 
 def test_engine_resolution() -> None:

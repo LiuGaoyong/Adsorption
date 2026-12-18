@@ -50,6 +50,7 @@ class SamplingLike(Protocol):
         """Bind the protocol to one rigid adsorbate on one site."""
         ...
 
+
 __all__ = [
     "AutoSites",
     "ExplicitSites",
@@ -372,7 +373,8 @@ def _unique_cores(
 ) -> list[tuple[int, ...]]:
     """Return the symmetry-unique site cores of a GraphAtoms system."""
     masks = system.get_site_core(
-        max_ncore=int(max_ncore), reduce_method=reduce_method
+        max_ncore=int(max_ncore),
+        # reduce_method=reduce_method,
     )
     matrix = np.atleast_2d(np.asarray(masks, dtype=bool))
     return [

@@ -31,7 +31,11 @@ import numpy as np
 from ase import Atoms
 from arrayff.models.pairwise.lj_kim import KIM_LJ_PARAMETERS
 
-from adsorption.geometry.mic import displacements_mic, is_periodic
+from adsorption.geometry.mic import (
+    displacements_mic,
+    is_periodic,
+    lattice_shifts,
+)
 from adsorption.geometry.site import SiteGeometry
 
 __all__ = [
@@ -199,27 +203,9 @@ def _translations(
     so on a periodic axis of height ``h`` the repeats ``|n| <= ceil(reach /
     h) + 1`` cover every image within ``reach``.
     """
-    if not is_periodic(cell, pbc):
+    if cell is None or not is_periodic(cell, pbc):
         return np.zeros((1, 3), dtype=float)
-    matrix = np.asarray(cell, dtype=float)
-    mask = (
-        np.ones(3, dtype=bool)
-        if pbc is None
-        else np.asarray(pbc, dtype=bool)
-    )
-    volume = abs(float(np.linalg.det(matrix)))
-    ranges = []
-    for axis in range(3):
-        if not mask[axis]:
-            ranges.append(np.zeros(1, dtype=int))
-            continue
-        other = [index for index in range(3) if index != axis]
-        normal = np.cross(matrix[other[0]], matrix[other[1]])
-        area = float(np.linalg.norm(normal))
-        count = int(np.ceil(reach * area / volume)) + 1
-        ranges.append(np.arange(-count, count + 1, dtype=int))
-    grid = np.stack(np.meshgrid(*ranges, indexing="ij"), axis=-1).reshape(-1, 3)
-    return grid.astype(float) @ matrix
+    return lattice_shifts(cell, pbc, reach)
 
 
 def adaptive_environment(

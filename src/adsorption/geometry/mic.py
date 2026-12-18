@@ -13,6 +13,14 @@ import itertools
 import numpy as np
 from ase.geometry import complete_cell, minkowski_reduce, wrap_positions
 
+__all__ = [
+    "PeriodicImageTree",
+    "displacements_mic",
+    "is_periodic",
+    "lattice_shifts",
+    "wrap_positions_periodic",
+]
+
 
 def is_periodic(cell: np.ndarray | None, pbc: np.ndarray | None = None) -> bool:
     """Return whether a cell supports minimum-image distances.
@@ -139,3 +147,164 @@ def _is_orthorhombic(cell: np.ndarray, tol: float = 1e-10) -> bool:
     """Return whether the cell matrix is diagonal with positive lengths."""
     off = cell - np.diag(np.diag(cell))
     return bool(np.all(np.abs(off) < tol) and np.all(np.diag(cell) > tol))
+
+
+def lattice_shifts(
+    cell: np.ndarray,
+    pbc: np.ndarray | None,
+    reach: float,
+    *,
+    inverse: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return the lattice translations that can bring an image within reach.
+
+    Args:
+        cell: ``(3, 3)`` cell matrix.
+        pbc: Optional ``(3,)`` periodic-axis mask; all axes when ``None``.
+        reach: Search radius in Angstrom.
+        inverse: Optional precomputed ``np.linalg.inv(cell)``.
+
+    Returns:
+        np.ndarray: Cartesian translation vectors, shape ``(n_shifts, 3)``.
+        A single zero vector when no axis is periodic.
+    """
+    matrix = np.asarray(cell, dtype=float)
+    mask = (
+        np.ones(3, dtype=bool)
+        if pbc is None
+        else np.asarray(pbc, dtype=bool)
+    )
+    if not mask.any() or abs(float(np.linalg.det(matrix))) <= 1e-12:
+        return np.zeros((1, 3), dtype=float)
+    inv = np.linalg.inv(matrix) if inverse is None else inverse
+    spacing = 1.0 / np.linalg.norm(inv.T, axis=1)
+    counts = np.where(
+        mask, 1 + np.ceil(float(reach) / spacing).astype(int), 0
+    )
+    ranges = [
+        np.arange(-int(count), int(count) + 1, dtype=int)
+        for count in counts
+    ]
+    grid = np.stack(np.meshgrid(*ranges, indexing="ij"), axis=-1).reshape(
+        -1, 3
+    )
+    return grid.astype(float) @ matrix
+
+
+def wrap_positions_periodic(
+    positions: np.ndarray,
+    cell: np.ndarray,
+    inverse: np.ndarray,
+    axes: np.ndarray,
+) -> np.ndarray:
+    """Wrap Cartesian positions into the cell along ``axes``."""
+    frac = np.asarray(positions, dtype=float) @ inverse
+    frac[:, axes] -= np.floor(frac[:, axes])
+    return frac @ cell
+
+
+class PeriodicImageTree:
+    """Cached neighbour tree over the periodic images of a rigid point set.
+
+    The points are wrapped into the cell, replicated over the translations
+    that can bring an image within ``cutoff`` of a wrapped query point and
+    stored in a :class:`scipy.spatial.cKDTree`. Repeated queries against
+    the same rigid block then avoid rebuilding the tree and re-inverting
+    the cell.
+    """
+
+    def __init__(
+        self,
+        positions: np.ndarray,
+        cell: np.ndarray | None,
+        pbc: np.ndarray | None,
+        cutoff: float,
+    ) -> None:
+        """Build the image tree.
+
+        Args:
+            positions: Block positions, shape ``(n, 3)``.
+            cell: ``(3, 3)`` cell matrix, or ``None`` for a non-periodic set.
+            pbc: ``(3,)`` periodic-axis mask, or ``None`` for all axes.
+            cutoff: Search cutoff in Angstrom.
+        """
+        from scipy.spatial import cKDTree  # noqa: PLC0415
+
+        points = np.asarray(positions, dtype=float)
+        self.n = int(len(points))
+        self.cutoff = float(cutoff)
+        self.periodic = cell is not None and is_periodic(cell, pbc)
+        if not self.periodic:
+            self.cell = None
+            self.inverse = None
+            self.axes = np.zeros(3, dtype=bool)
+            self.shifts = np.zeros((1, 3), dtype=float)
+            wrapped = points
+        else:
+            assert cell is not None
+            self.cell = np.asarray(cell, dtype=float)
+            self.inverse = np.linalg.inv(self.cell)
+            mask = (
+                np.ones(3, dtype=bool)
+                if pbc is None
+                else np.asarray(pbc, dtype=bool)
+            )
+            self.axes = mask & self.cell.any(1)
+            self.shifts = lattice_shifts(
+                self.cell, self.axes, self.cutoff, inverse=self.inverse
+            )
+            wrapped = self.wrap(points)
+        self.owner = np.tile(np.arange(self.n, dtype=int), len(self.shifts))
+        images = (
+            wrapped[None, :, :] + self.shifts[:, None, :]
+        ).reshape(-1, 3)
+        self.tree = cKDTree(images)
+
+    def wrap(self, positions: np.ndarray) -> np.ndarray:
+        """Wrap positions into the cell along the periodic axes."""
+        points = np.asarray(positions, dtype=float)
+        if not self.periodic:
+            return points
+        assert self.cell is not None and self.inverse is not None
+        return wrap_positions_periodic(
+            points, self.cell, self.inverse, self.axes
+        )
+
+    def query_raw(
+        self,
+        adsorbate: np.ndarray,
+        *,
+        return_vectors: bool = False,
+    ) -> (
+        tuple[np.ndarray, np.ndarray, np.ndarray]
+        | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    ):
+        """Return every image hit within the cutoff.
+
+        Args:
+            adsorbate: Wrapped or unwrapped adsorbate points, shape ``(m, 3)``.
+            return_vectors: Also return ``points[ads] - image`` vectors.
+
+        Returns:
+            tuple: Owner block index, adsorbate index, distance and optionally
+            the adsorbate-minus-image displacement vectors.
+        """
+        points = self.wrap(adsorbate)
+        found = self.tree.query_ball_point(points, self.cutoff)
+        counts = np.fromiter(
+            (len(neighbors) for neighbors in found), dtype=int, count=len(found)
+        )
+        if counts.sum() == 0:
+            empty = np.zeros(0, dtype=int)
+            zeros = np.zeros((0, 3), dtype=float)
+            if return_vectors:
+                return empty, empty, np.zeros(0, dtype=float), zeros
+            return empty, empty, np.zeros(0, dtype=float)
+        image = np.concatenate([np.asarray(f, dtype=int) for f in found])
+        ads = np.repeat(np.arange(len(points)), counts)
+        owner = self.owner[image]
+        delta = points[ads] - self.tree.data[image]
+        distance = np.linalg.norm(delta, axis=1)
+        if return_vectors:
+            return owner, ads, distance, delta
+        return owner, ads, distance

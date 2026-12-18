@@ -7,25 +7,12 @@ are rendered into a single PNG.
 
 from __future__ import annotations
 
-# ruff: noqa: E402
-
 import os
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-_MPL_CACHE = Path(tempfile.gettempdir()) / "adsorption-mpl-cache"
-_MPL_CACHE.mkdir(parents=True, exist_ok=True)
-os.environ.setdefault("MPLCONFIGDIR", str(_MPL_CACHE))
-
-import matplotlib
-
-matplotlib.use("Agg")
-
 from ase import Atoms
-from ase.visualize.plot import plot_atoms
-from matplotlib import pyplot as plt
-from matplotlib.axes import Axes
 
 __all__ = ["plot"]
 
@@ -61,6 +48,15 @@ def plot(
     Returns:
         Path: The written PNG path.
     """
+    mpl_cache = Path(tempfile.gettempdir()) / "adsorption-mpl-cache"
+    mpl_cache.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("MPLCONFIGDIR", str(mpl_cache))
+    import matplotlib  # noqa: PLC0415
+
+    matplotlib.use("Agg")
+    from ase.visualize.plot import plot_atoms  # noqa: PLC0415
+    from matplotlib import pyplot as plt  # noqa: PLC0415
+
     png = Path(pngfname).with_suffix(".png")
     png.parent.mkdir(parents=True, exist_ok=True)
 
@@ -69,8 +65,7 @@ def plot(
     # cell boundary and hides the site that the figure is meant to show.
 
     fig, axes = plt.subplots(2, 2, dpi=dpi, figsize=figsize)
-    for ax, rotation in zip(axes.flatten(), _ROTATIONS):
-        assert isinstance(ax, Axes)
+    for ax, rotation in zip(axes.flatten(), _ROTATIONS, strict=True):
         plot_atoms(
             show,
             ax=ax,

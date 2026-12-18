@@ -61,6 +61,7 @@ __all__ = [
     "DEFAULT_D_MODE",
     "DEFAULT_D_PAD",
     "DEFAULT_HEMISPHERE",
+    "DEFAULT_INCLUDE_NORMAL",
     "DEFAULT_N_D",
     "DEFAULT_N_OA",
     "DEFAULT_N_ROT",
@@ -110,6 +111,9 @@ DEFAULT_D_CONTACT_SCALE = 1.0
 
 DEFAULT_HEMISPHERE = False
 """Whether the direction set is restricted to the outward hemisphere."""
+
+DEFAULT_INCLUDE_NORMAL = False
+"""Whether the exact outward site normal is anchored into the direction set."""
 
 
 @dataclass(frozen=True)
@@ -252,6 +256,9 @@ class Sampling:
             geometric screen.
         hemisphere: Whether to keep only the directions on the outward side
             of the site.
+        include_normal: Whether to prepend the exact outward site normal
+            ``n_s`` as a polar anchor direction whenever no retained grid ray
+            lies within ``1e-3`` rad of ``n_s``.
         d_mode: ``"array"`` for one distance array per binding (the
             default), ``"adaptive"`` for one per direction and orientation.
         d_floor: Smallest lower end point of the adaptive array, in Angstrom.
@@ -272,6 +279,7 @@ class Sampling:
     d_max_radius_scale: float = DEFAULT_D_MAX_RADIUS_SCALE
     d_contact_scale: float = DEFAULT_D_CONTACT_SCALE
     hemisphere: bool = DEFAULT_HEMISPHERE
+    include_normal: bool = DEFAULT_INCLUDE_NORMAL
     d_mode: DistanceMode = DEFAULT_D_MODE
     d_floor: float = DEFAULT_D_FLOOR
     d_pad: float = DEFAULT_D_PAD
@@ -342,8 +350,14 @@ class Sampling:
         the site, so a binding cannot be shared across sites when either is
         active.
         """
-        return bool(self.hemisphere) or (
-            self.distances is None and self.d_min is None and not self.adaptive
+        return (
+            bool(self.hemisphere)
+            or bool(self.include_normal)
+            or (
+                self.distances is None
+                and self.d_min is None
+                and not self.adaptive
+            )
         )
 
     def _directions(
@@ -356,18 +370,31 @@ class Sampling:
         )
         points = np.asarray(grid.points(int(self.n_oa)), dtype=float)
         indices = np.arange(len(points), dtype=int)
-        if not self.hemisphere:
-            return points, indices
-        if site is None:
-            raise ValueError(
-                "hemisphere=True needs a site geometry to define the normal."
-            )
-        keep = points @ np.asarray(site.normal, dtype=float) > 0.0
-        if not np.any(keep):
-            raise ValueError(
-                "No direction of the grid lies in the outward hemisphere."
-            )
-        return points[keep], indices[keep]
+        if self.hemisphere:
+            if site is None:
+                raise ValueError(
+                    "hemisphere=True needs a site geometry to define the "
+                    "normal."
+                )
+            normal = np.asarray(site.normal, dtype=float)
+            keep = points @ normal > 0.0
+            if not np.any(keep):
+                raise ValueError(
+                    "No direction of the grid lies in the outward hemisphere."
+                )
+            points, indices = points[keep], indices[keep]
+        if self.include_normal:
+            if site is None:
+                raise ValueError(
+                    "include_normal=True needs a site geometry to define the "
+                    "normal."
+                )
+            normal = np.asarray(site.normal, dtype=float)
+            normal = normal / float(np.linalg.norm(normal))
+            if not np.any(points @ normal > 1.0 - 5e-7):
+                points = np.vstack((normal[None, :], points))
+                indices = np.concatenate((np.array([-1], dtype=int), indices))
+        return points, indices
 
     def _distances(
         self,
@@ -478,7 +505,7 @@ class Sampling:
         distance, and ``n_oa`` is the grid size, of which the hemisphere
         binding keeps a site-dependent subset.
         """
-        return {
+        sig: dict[str, Any] = {
             "n_oa": int(self.n_oa),
             "hemisphere": bool(self.hemisphere),
             "n_rot": (
@@ -503,3 +530,6 @@ class Sampling:
             "orientation_kind": self.orientation_kind,
             "grid": getattr(self.grid, "name", "fibonacci"),
         }
+        if self.include_normal:
+            sig["include_normal"] = True
+        return sig

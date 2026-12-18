@@ -10,8 +10,14 @@ from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
+
 from adsorption.base import FilterStage
-from adsorption.dedup import BasinDeduplicator, TrialDeduplicator
+from adsorption.dedup import (
+    BASIN_FINGERPRINT_META_KEY,
+    BasinDeduplicator,
+    TrialDeduplicator,
+)
 
 class _GlobalDedup:
     """Driver-side deduplication across workers and actors.
@@ -36,6 +42,9 @@ class _GlobalDedup:
         self.n_duplicates = 0
         self.n_by_stage: Counter[str] = Counter()
         self._seen: list[dict[str, list[float]]] = [{} for _ in self.stages]
+        self._fingerprints: list[dict[str, list[np.ndarray | None]]] = [
+            {} for _ in self.stages
+        ]
 
     @property
     def stage_name(self) -> str:
@@ -64,19 +73,43 @@ class _GlobalDedup:
         position: int,
         key: str,
         energy: float | None,
+        fingerprint: np.ndarray | None = None,
     ) -> bool:
-        """Register ``(key, energy)`` for one stage and report a repeat."""
+        """Register ``(key, energy, fingerprint)`` for one stage."""
         stage = self.stages[position]
         energies = self._seen[position].setdefault(key, [])
-        if not isinstance(stage, BasinDeduplicator) or energy is None:
+        if not isinstance(stage, BasinDeduplicator):
             if energies:
                 return True
             energies.append(float("nan"))
             return False
-        for seen in energies:
-            if math.isnan(seen) or abs(seen - energy) <= stage.e_tol:
+        fps = self._fingerprints[position].setdefault(key, [])
+        use_fp = (
+            stage.method == "local_bliss"
+            and stage.tau_f is not None
+            and fingerprint is not None
+        )
+        if energy is None:
+            for seen_fp in fps:
+                if not use_fp or seen_fp is None:
+                    return True
+                assert stage.tau_f is not None
+                if float(np.max(np.abs(seen_fp - fingerprint))) <= stage.tau_f:
+                    return True
+            energies.append(float("nan"))
+            fps.append(None if fingerprint is None else fingerprint.copy())
+            return False
+        for index, seen in enumerate(energies):
+            if not (math.isnan(seen) or abs(seen - energy) <= stage.e_tol):
+                continue
+            seen_fp = fps[index] if index < len(fps) else None
+            if not use_fp or seen_fp is None:
+                return True
+            assert stage.tau_f is not None
+            if float(np.max(np.abs(seen_fp - fingerprint))) <= stage.tau_f:
                 return True
         energies.append(float(energy))
+        fps.append(None if fingerprint is None else fingerprint.copy())
         return False
 
     def apply(self, payload: dict[str, Any]) -> bool:
@@ -93,11 +126,17 @@ class _GlobalDedup:
         meta = payload.get("meta", {})
         energy = meta.get("relaxed_energy")
         energy = None if energy is None else float(energy)
+        raw_fp = meta.get(BASIN_FINGERPRINT_META_KEY)
+        fingerprint = (
+            None
+            if raw_fp is None
+            else np.asarray(raw_fp, dtype=float)
+        )
         for position, stage in enumerate(self.stages):
             key = meta.get(stage.meta_key)
             if key is None:
                 continue
-            if not self._repeats(position, str(key), energy):
+            if not self._repeats(position, str(key), energy, fingerprint):
                 continue
             self.n_duplicates += 1
             name = type(stage).__name__

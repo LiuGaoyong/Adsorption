@@ -37,11 +37,15 @@ from adsorption._bliss import BondRule, fast_bliss_key
 from adsorption.base import Trial, Verdict, canonical_key
 
 __all__ = [
+    "BASIN_FINGERPRINT_META_KEY",
     "BasinDeduplicator",
     "TrialDeduplicator",
     "bliss_key",
     "local_bliss_key",
 ]
+
+BASIN_FINGERPRINT_META_KEY = "basin_fingerprint"
+"""Transient metadata key carrying a local-BLISS continuous fingerprint."""
 
 _REF_CACHE: dict[tuple[Any, ...], Any] = {}
 _REF_CACHE_LIMIT = 16
@@ -502,8 +506,18 @@ class BasinDeduplicator:
                 n_substrate=n_substrate,
                 bonds=self.bonds,
             )
+        n_substrate = trial.meta.get("n_substrate")
+        if isinstance(n_substrate, (int, np.integer)) and not isinstance(
+            n_substrate, bool
+        ):
+            resolved_n = int(n_substrate)
+        else:
+            resolved_n = None
         return canonical_key(
-            atoms, cutoff=self.cutoff, resolution=self.resolution
+            atoms,
+            cutoff=self.cutoff,
+            resolution=self.resolution,
+            n_substrate=resolved_n,
         )
 
     def is_duplicate(
@@ -591,6 +605,8 @@ class BasinDeduplicator:
             trial.meta["basin_key"] = key
             if self.method == "local_bliss":
                 trial.meta["motif_key"] = key
+                if fp is not None:
+                    trial.meta[BASIN_FINGERPRINT_META_KEY] = fp.tolist()
             if energy is not None:
                 trial.meta["relaxed_energy"] = float(energy)
         return Verdict(True, energy, "unique", None)

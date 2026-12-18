@@ -239,6 +239,15 @@ class TestRandomQuaternions:
 
         assert result.dtype == np.float64
 
+    def test_vector_part_spans_both_signs(self):
+        """Haar-uniform quaternions cover all signs, not one quadrant."""
+        rng = np.random.default_rng(12345)
+        result = _quat.random_quaternions(200, xp=np, rng=rng)
+        assert np.all(result[:, 0] >= 0.0)
+        for axis in (1, 2, 3):
+            assert np.any(result[:, axis] > 0.0)
+            assert np.any(result[:, axis] < 0.0)
+
 
 class TestCopysign:
     """Test _copysign function."""

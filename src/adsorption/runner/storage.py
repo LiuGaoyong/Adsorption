@@ -20,8 +20,9 @@ from ase.io import write
 
 from adsorption.base import FilterStage, Trial
 from adsorption.base.pipeline import Record
-from adsorption.filters.relaxation import RELAXED_META_KEY
-from adsorption.generate import RandomConfigurationGenerator
+
+_RELAXED_META_KEY = "relaxed"
+"""Metadata key of relaxed structures (mirrors ``RELAXED_META_KEY``)."""
 
 _RECORD_MODES = ("all", "accepted", "none")
 _COMPRESSIONS = ("none", "gzip")
@@ -154,7 +155,7 @@ def _record_payload(
     meta = {
         key: value
         for key, value in record.trial.meta.items()
-        if key != RELAXED_META_KEY
+        if key != _RELAXED_META_KEY
     }
     return {
         "index": int(record.trial.index),
@@ -188,7 +189,7 @@ def _accepted_atoms(record: Record) -> Atoms | None:
     atoms = record.trial.atoms.copy()
     atoms.calc = None
     meta = record.trial.meta
-    relaxed = meta.get(RELAXED_META_KEY)
+    relaxed = meta.get(_RELAXED_META_KEY)
     moved = False
     if isinstance(relaxed, Mapping):
         # The last relaxation tier left its relaxed structure; persist that
@@ -330,6 +331,10 @@ def _placement_info(generator: Any) -> dict[str, Any]:
     ``sampling`` is ``"product"`` (with the name of the direction ``grid``)
     or ``"random"`` (with the ``seed``).
     """
+    from adsorption.generate import (  # noqa: PLC0415
+        RandomConfigurationGenerator,
+    )
+
     if isinstance(generator, RandomConfigurationGenerator):
         return {"sampling": "random", "seed": int(generator.seed)}
     grid = str(generator.sampling.signature().get("grid", ""))

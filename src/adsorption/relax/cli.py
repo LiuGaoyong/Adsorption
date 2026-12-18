@@ -108,6 +108,7 @@ def _run(args: argparse.Namespace) -> int:
         threads_per_worker=int(_pick(args, config, "threads_per_worker", 0)),
         engine=str(_pick(args, config, "engine", "auto")),
         cpus_per_actor=_pick(args, config, "cpus_per_actor", None),
+        gpus_per_actor=float(_pick(args, config, "gpus_per_actor", 0.0)),
         ray_address=_pick(args, config, "ray_address", None),
         resume=not args.no_resume,
         n_substrate=_pick(args, config, "n_substrate", None),
@@ -266,6 +267,12 @@ def _parser() -> argparse.ArgumentParser:
         dest="cpus_per_actor",
         type=int,
         help="CPUs (and Torch threads) of every Ray actor (default: 1)",
+    )
+    run.add_argument(
+        "--gpus-per-actor",
+        dest="gpus_per_actor",
+        type=float,
+        help="GPUs reserved by every Ray actor (default: 0)",
     )
     run.add_argument(
         "--ray-address",
