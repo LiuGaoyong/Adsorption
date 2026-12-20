@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -387,6 +388,188 @@ def test_storage_policy_accepted_only_and_adsorbate(tmp_path: Path) -> None:
         assert len(rows) == 2
         first = rows[0].toatoms()
         assert len(first) == 2  # the CO adsorbate only
-        assert rows[0].key_value_pairs["n_substrate"] == \
-            rows[0].key_value_pairs["n_substrate"]
+        assert rows[0].key_value_pairs["n_substrate"] == 8
         assert "index" in rows[0].key_value_pairs
+
+
+def test_global_dedup_local_bliss_respects_tau_f() -> None:
+    """The parallel basin pass honors local-BLISS fingerprint tolerance."""
+    from adsorption.dedup import BASIN_FINGERPRINT_META_KEY, BasinDeduplicator
+
+    stage = BasinDeduplicator(
+        method="local_bliss", e_tol=0.05, tau_f=0.1
+    )
+    dedup = _run._GlobalDedup([stage])
+    assert dedup is not None
+
+    def payload(index: int, fp: list[float]) -> dict[str, Any]:
+        return {
+            "index": index,
+            "meta": {
+                "basin_key": "motif",
+                "motif_key": "motif",
+                "relaxed_energy": -1.0,
+                BASIN_FINGERPRINT_META_KEY: fp,
+            },
+            "first_failed": None,
+            "verdicts": [
+                {
+                    "filter": "BasinDeduplicator",
+                    "accepted": True,
+                    "value": -1.0,
+                    "reason": "unique",
+                    "detail": None,
+                }
+            ],
+        }
+
+    assert dedup.apply(payload(1, [0.0, 0.0])) is False
+    # Same key and energy, fingerprint within tau_f -> duplicate.
+    assert dedup.apply(payload(2, [0.05, 0.05])) is True
+    # Same key and energy, fingerprint outside tau_f -> distinct basin.
+    assert dedup.apply(payload(3, [0.30, 0.0])) is False
+    assert dedup.apply(payload(4, [0.35, 0.05])) is True
+    assert dedup.n_duplicates == 2
+
+
+def test_interval_batch_strips_transient_fingerprint(tmp_path: Path) -> None:
+    """Worker payloads keep the fingerprint for dedup but drop it on write."""
+    import io
+
+    from adsorption.dedup import BASIN_FINGERPRINT_META_KEY
+    from adsorption.runner.engines import _IntervalBatch, _consume_batch
+    from adsorption.runner.storage import _Storage
+
+    class _Db:
+        def __init__(self) -> None:
+            self.rows: list[dict[str, Any]] = []
+
+        def write(self, atoms: Atoms, key_value_pairs: dict[str, Any]) -> None:
+            self.rows.append(key_value_pairs)
+
+    payload = {
+        "index": 7,
+        "meta": {
+            "basin_key": "k",
+            BASIN_FINGERPRINT_META_KEY: [0.1, 0.2],
+        },
+        "first_failed": None,
+        "verdicts": [],
+    }
+    batch = _IntervalBatch(
+        start=7,
+        stop=7,
+        total=1,
+        accepted=1,
+        first_failed={},
+        payloads=[payload],
+        rows=[],
+    )
+    stream = io.StringIO()
+    database = _Db()
+    totals: dict[str, Any] = {
+        "total": 0,
+        "accepted": 0,
+        "first_failed": Counter(),
+        "n_duplicates_global": 0,
+    }
+    _consume_batch(
+        batch,
+        storage=_Storage(),
+        records_stream=stream,
+        database=database,
+        dedup=None,
+        totals=totals,
+    )
+    written = json.loads(stream.getvalue())
+    assert BASIN_FINGERPRINT_META_KEY not in written["meta"]
+
+
+def test_cold_import_does_not_load_heavy_packages() -> None:
+    """Importing worker entry points must not eagerly load heavy packages."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, adsorption, adsorption.runner.engines, "
+        "adsorption.relax.relax, graphatoms; "
+        "heavy = [m for m in ('pymatgen', 'rdkit', 'torch', 'matplotlib') "
+        "if m in sys.modules]; "
+        "assert not heavy, f'unexpected eager imports: {heavy}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_loky_consecutive_runs_isolate_generators_and_stream_xyz(
+    tmp_path: Path,
+) -> None:
+    """Consecutive loky runs reuse workers without generator crosstalk."""
+    from ase.build import fcc111, molecule
+    from ase.db import connect
+    from ase.io import read as ase_read
+    from ase.io import write as ase_write
+
+    slab = fcc111("Cu", (2, 2, 2), vacuum=8.0, orthogonal=True)
+    slab.info.clear()
+    sub_p = tmp_path / "sub.xyz"
+    co_p = tmp_path / "co.xyz"
+    h2o_p = tmp_path / "h2o.xyz"
+    ase_write(str(sub_p), slab)
+    ase_write(str(co_p), molecule("CO"))
+    ase_write(str(h2o_p), molecule("H2O"))
+
+    base = {
+        "substrate": {"_target_": "ase.io.read", "filename": str(sub_p)},
+        "sites": {"cores": [[4]]},
+        "protocol": {
+            "n_oa": 6,
+            "n_rot": 2,
+            "n_d": 1,
+            "d_min": 2.0,
+            "d_max": 2.0,
+        },
+        "filters": [
+            {"_target_": "adsorption.filters.GeometryFilter", "scale": 0.5}
+        ],
+        "storage": {
+            "records": "accepted",
+            "structures": "adsorbate",
+            "xyz": True,
+        },
+        "parallel": {
+            "engine": "joblib",
+            "backend": "loky",
+            "n_jobs": 2,
+            "chunk_factor": 2,
+        },
+    }
+    s1 = run_config(
+        {
+            **base,
+            "adsorbate": {"_target_": "ase.io.read", "filename": str(co_p)},
+            "outputs": str(tmp_path / "run_co"),
+        }
+    )
+    s2 = run_config(
+        {
+            **base,
+            "adsorbate": {"_target_": "ase.io.read", "filename": str(h2o_p)},
+            "outputs": str(tmp_path / "run_h2o"),
+        }
+    )
+    with connect(str(s1.accepted_path), use_lock_file=False) as db1:
+        f1 = {row.formula for row in db1.select()}
+    with connect(str(s2.accepted_path), use_lock_file=False) as db2:
+        f2 = {row.formula for row in db2.select()}
+    assert f1 == {"CO"}
+    assert f2 == {"H2O"}
+    xyz_frames = ase_read(str(tmp_path / "run_h2o" / "accepted.xyz"), index=":")
+    assert len(xyz_frames) == s2.accepted
+    indices = [int(frame.info["index"]) for frame in xyz_frames]
+    assert indices == sorted(indices)

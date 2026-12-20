@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build>=0.11.15,<0.12"]
+requires = ["uv_build>=0.11.15,<0.15"]
 build-backend = "uv_build"
 
 [project.urls]
@@ -9,7 +9,7 @@ Issues = "https://github.com/LiuGaoyong/Adsorption/issues/"
 
 [project]
 name = "adsorption"
-version = "0.3.2"
+version = "0.3.3"
 readme = "README.md"
 description = "Adsorption Based on ASE."
 keywords = ["chemistry", "adsorption"]
@@ -31,7 +31,7 @@ dependencies = [
     "scipy",
     "scikit-learn",
     "typing-extensions",
-    "graphatoms>=4.0",
+    "graphatoms>=4.1.0",
     "rdkit>=2025",
     'hydra-core',
     "pyyaml>=6",
@@ -61,9 +61,10 @@ dev = [
 # uv config
 [tool.uv]
 package = true
-[[tool.uv.index]]
-url = "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple" # TUNA
-default = true
+default-groups = ["dev"]
+# Keep pyproject.toml and uv.lock on official PyPI so CI and Dependabot can
+# resolve packages without hitting blocked third-party mirrors. For a local
+# mirror in China, set UV_DEFAULT_INDEX or configure ~/.config/uv/uv.toml.
 
 # pytest config
 [tool.pytest.ini_options]
@@ -92,6 +93,9 @@ convention = "google"
 [tool.pixi.package.build]
 backend = { name = "pixi-build-python", version = "*" }
 
+[tool.pixi.package.host-dependencies]
+uv-build = ">=0.11.15,<0.15"
+
 [tool.pixi.workspace]
 preview = ["pixi-build"]
 channels = ["conda-forge"]
@@ -99,6 +103,10 @@ platforms = ["linux-64", "osx-arm64"]
 
 [tool.pixi.pypi-dependencies]
 adsorption = { path = ".", editable = true }
+# Temporarily resolved from PyPI while conda-forge CDN finishes indexing
+# noarch/graphatoms-4.1.0-pyhc364b38_0.conda; move back to
+# [tool.pixi.dependencies] and re-run `pixi lock` once available on CDN.
+graphatoms = ">=4.1.0"
 
 [tool.pixi.environments]
 default = { solve-group = "default" }
@@ -116,7 +124,6 @@ numpy = ">=0.0"
 scipy = ">=0.0"
 scikit-learn = ">=0.0"
 typing-extensions = ">=0.0"
-graphatoms = ">=4.0"
 rdkit = ">=2025"
 pyyaml = ">=6"
 ruff = ">=0.11"

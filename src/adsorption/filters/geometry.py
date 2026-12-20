@@ -24,7 +24,7 @@ from adsorption.base import (
     Trial,
     Verdict,
 )
-from adsorption.geometry.mic import displacements_mic, is_periodic
+from adsorption.geometry.mic import PeriodicImageTree, displacements_mic
 
 __all__ = ["GeometryFilter", "cross_pairs"]
 
@@ -113,42 +113,24 @@ class _SubstrateImages:
         pbc: np.ndarray,
         cutoff: float,
     ) -> None:
-        from scipy.spatial import cKDTree  # noqa: PLC0415
-
-        self.cutoff = float(cutoff)
-        self.n = len(substrate)
-        self.periodic = is_periodic(cell, pbc)
-        if not self.periodic:
-            self.cell = None
-            self.axes = np.zeros(3, dtype=bool)
-            self.owner = np.arange(self.n)
-            self.tree = cKDTree(substrate)
-            return
-        self.cell = np.asarray(cell, dtype=float)
-        self.axes = np.ones(3, dtype=bool) if pbc is None else np.asarray(
-            pbc, dtype=bool
-        ) & self.cell.any(1)
-        wrapped = self.wrap(substrate)
-        # Interplanar spacing of each axis bounds the translations needed.
-        spacing = 1.0 / np.linalg.norm(np.linalg.inv(self.cell).T, axis=1)
-        reach = np.where(
-            self.axes, 1 + np.ceil(self.cutoff / spacing).astype(int), 0
-        )
-        grid = np.array(
-            np.meshgrid(*[np.arange(-r, r + 1) for r in reach], indexing="ij")
-        ).reshape(3, -1).T
-        shifts = grid @ self.cell
-        images = (wrapped[None, :, :] + shifts[:, None, :]).reshape(-1, 3)
-        self.owner = np.tile(np.arange(self.n), len(shifts))
-        self.tree = cKDTree(images)
+        self._tree = PeriodicImageTree(substrate, cell, pbc, cutoff)
+        self.cutoff = self._tree.cutoff
+        self.n = self._tree.n
+        self.periodic = self._tree.periodic
+        self.cell = self._tree.cell
+        self.axes = self._tree.axes
+        self.owner = self._tree.owner
+        self.tree = self._tree.tree
 
     def wrap(self, positions: np.ndarray) -> np.ndarray:
         """Wrap positions into the cell along the periodic axes."""
-        if not self.periodic:
-            return positions
-        frac = np.linalg.solve(self.cell.T, positions.T).T
-        frac[:, self.axes] -= np.floor(frac[:, self.axes])
-        return frac @ self.cell
+        return self._tree.wrap(positions)
+
+    def query_raw(
+        self, adsorbate: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return raw image hits: substrate owner, adsorbate index, distance."""
+        return self._tree.query_raw(adsorbate)
 
     def query(
         self, adsorbate: np.ndarray
@@ -158,28 +140,17 @@ class _SubstrateImages:
         The pairs come sorted by substrate index, then adsorbate index, the
         order :func:`_cross_pairs` reports them in.
         """
-        points = self.wrap(np.asarray(adsorbate, dtype=float))
-        found = self.tree.query_ball_point(points, self.cutoff)
-        counts = np.fromiter(
-            (len(f) for f in found), dtype=int, count=len(found)
-        )
-        if counts.sum() == 0:
-            empty = np.zeros(0, dtype=int)
-            return empty, empty, np.zeros(0, dtype=float)
-        image = np.concatenate([np.asarray(f, dtype=int) for f in found])
-        right = np.repeat(np.arange(len(points)), counts)
-        left = self.owner[image]
-        distance = np.linalg.norm(
-            points[right] - self.tree.data[image], axis=1
-        )
-        # Keep the closest image of every (substrate, adsorbate) pair.
-        pair = left * len(points) + right
+        left, right, distance = self._tree.query_raw(adsorbate)
+        if len(left) == 0:
+            return left, right, distance
+        n_ads = len(adsorbate)
+        pair = left * n_ads + right
         order = np.lexsort((distance, pair))
         pair, distance = pair[order], distance[order]
         first = np.ones(len(pair), dtype=bool)
         first[1:] = pair[1:] != pair[:-1]
         pair, distance = pair[first], distance[first]
-        return pair // len(points), pair % len(points), distance
+        return pair // n_ads, pair % n_ads, distance
 
 
 class GeometryFilter(AdsorptionConfigurationFilterABC):
@@ -204,9 +175,7 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         element_overrides: Mapping[int, float] | None = None,
         pair_overrides: Mapping[tuple[int, int], float] | None = None,
         floor_check: Literal["warn", "error", "off"] = "warn",
-        sigma: Mapping[int, float] = {
-            i: KIM_LJ_PARAMETERS[i][2] for i in KIM_LJ_PARAMETERS
-        },
+        sigma: Mapping[int, float] | None = None,
         record_key: bool = False,
         key_cutoff: float = 5.0,
         **kw,
@@ -231,6 +200,10 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
             ValueError: If the table or a threshold is invalid.
         """
         super().__init__(record_key=record_key, key_cutoff=key_cutoff)
+        if sigma is None:
+            sigma = {
+                i: KIM_LJ_PARAMETERS[i][2] for i in KIM_LJ_PARAMETERS
+            }
         if not sigma:
             raise ValueError("sigma must not be empty.")
         values = {int(key): float(value) for key, value in sigma.items()}
@@ -398,11 +371,13 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         """
         if self._explicit_r_cut:
             return self.r_cut
-        substrate = np.unique(substrate_numbers)
-        adsorbate = np.unique(adsorbate_numbers)
-        key = (substrate.tobytes(), adsorbate.tobytes())
+        sub_key = np.ascontiguousarray(substrate_numbers, dtype=int).tobytes()
+        ads_key = np.ascontiguousarray(adsorbate_numbers, dtype=int).tobytes()
+        key = (sub_key, ads_key)
         cutoff = self._r_cut_cache.get(key)
         if cutoff is None:
+            substrate = np.unique(substrate_numbers)
+            adsorbate = np.unique(adsorbate_numbers)
             size = self._floor_matrix.shape[0]
             if substrate.max() >= size or adsorbate.max() >= size:
                 cutoff = self.r_cut
@@ -478,10 +453,10 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         images = self._substrate_images(
             substrate, trial.atoms.cell.array, trial.atoms.pbc, cutoff
         )
-        left, right, distance = images.query(adsorbate)
-        right = right + n_substrate
+        left, ads, distance = images.query_raw(adsorbate)
         if len(left) == 0:
             return Verdict(True, value=float("inf"), reason="ok")
+        right = ads + n_substrate
         floors = self._pair_floors(numbers[left], numbers[right])
         slack = np.asarray(distance, dtype=float) - floors
         position = int(np.argmin(slack))

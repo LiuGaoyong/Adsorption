@@ -21,13 +21,13 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from functools import cached_property
+import hashlib
 from typing import Any, Literal, Protocol, runtime_checkable
 import numpy as np
 from arrayff.neighbors import neighbor_list
 from ase import Atoms
-from graphatoms.utils.bytestool import hash_string
 
-from adsorption.base._fastkey import pair_rows, supports
+from adsorption.base._fastkey import sorted_payload, supports
 
 __all__ = [
     "AdsorptionConfigurationFilterABC",
@@ -87,18 +87,29 @@ def canonical_key(
     if n_substrate is not None and 0 < n_substrate < len(atoms) and supports(
         atoms
     ):
-        z_i, z_j, distance = pair_rows(atoms, float(cutoff), int(n_substrate))
-    else:
-        i, j, distance = neighbor_list("ijd", atoms, cutoff=cutoff)
-        numbers = np.asarray(atoms.numbers, dtype=np.int64)
-        z_i = numbers[np.asarray(i, dtype=int)]
-        z_j = numbers[np.asarray(j, dtype=int)]
+        payload_bytes = sorted_payload(
+            atoms, float(cutoff), int(n_substrate), float(resolution)
+        )
+        if payload_bytes is not None:
+            return hashlib.blake2b(
+                payload_bytes,
+                digest_size=16,
+                person=b"GraphAtoms",
+            ).hexdigest()
+    i, j, distance = neighbor_list("ijd", atoms, cutoff=cutoff)
+    numbers = np.asarray(atoms.numbers, dtype=np.int64)
+    z_i = numbers[np.asarray(i, dtype=int)]
+    z_j = numbers[np.asarray(j, dtype=int)]
     int_d = np.rint(np.asarray(distance, dtype=float) / resolution).astype(
         np.int64
     )
     order = np.lexsort((int_d, z_j, z_i))
     payload = np.column_stack([z_i[order], z_j[order], int_d[order]])
-    return hash_string(payload.astype("<i8").tobytes())
+    return hashlib.blake2b(
+        payload.astype("<i8", copy=False).tobytes(),
+        digest_size=16,
+        person=b"GraphAtoms",
+    ).hexdigest()
 
 
 @dataclass(frozen=True, eq=False)
@@ -170,9 +181,6 @@ class Trial:
     @cached_property
     def natoms_substrate(self) -> int:
         """Return the substrate size recorded in the trial metadata.
-
-        Args:
-            trial: The trial.
 
         Returns:
             int: The number of substrate atoms.

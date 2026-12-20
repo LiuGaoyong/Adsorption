@@ -11,13 +11,12 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ase import Atoms
-from graphatoms.utils import rdutils
-from rdkit import Chem
-from rdkit.Chem import AllChem
-from rdkit.Chem import Mol as RDMol
+
+if TYPE_CHECKING:
+    from rdkit.Chem import Mol as RDMol
 
 __all__ = [
     "atoms_from_smiles",
@@ -47,20 +46,9 @@ def to_ase(mol: RDMol, conformer_id: int = -1) -> Atoms:
     Returns:
         Atoms: The structure, in the RDKit atom order.
     """
-    if conformer_id < 0:
-        return rdutils.rdmol2ase(mol)
-    else:
-        conformer = mol.GetConformer(int(conformer_id))
-        symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
-        positions = [
-            (
-                conformer.GetAtomPosition(index).x,
-                conformer.GetAtomPosition(index).y,
-                conformer.GetAtomPosition(index).z,
-            )
-            for index in range(mol.GetNumAtoms())
-        ]
-        return Atoms(symbols=symbols, positions=positions)
+    from graphatoms.utils import rdutils  # noqa: PLC0415
+
+    return rdutils.rdmol2ase(mol, conformer_id=int(conformer_id))
 
 
 def xyz_block(atoms: Atoms) -> str:
@@ -72,6 +60,8 @@ def xyz_block(atoms: Atoms) -> str:
     Returns:
         str: The XYZ block.
     """
+    from graphatoms.utils import rdutils  # noqa: PLC0415
+
     return rdutils.get_xyz_str(
         geometry=atoms.positions,
         numbers=atoms.numbers,
@@ -94,6 +84,8 @@ def mol_from_atoms(atoms: Atoms, charge: int = 0) -> RDMol:
     Raises:
         ValueError: If RDKit cannot read the structure.
     """
+    from graphatoms.utils import rdutils  # noqa: PLC0415
+
     return rdutils.get_rdmol(
         numbers=atoms.numbers,
         geometry=atoms.positions,
@@ -113,6 +105,8 @@ def embed(mol: RDMol, seed: int) -> None:
     Raises:
         ValueError: If RDKit cannot embed the molecule.
     """
+    from rdkit.Chem import AllChem  # noqa: PLC0415
+
     parameters = AllChem.ETKDGv3()  # type: ignore[attr-defined]
     parameters.randomSeed = int(seed)
     parameters.numThreads = 1
@@ -133,6 +127,8 @@ def rotatable_bonds(mol: RDMol) -> list[tuple[int, int, int, int]]:
     Returns:
         list[tuple[int, int, int, int]]: The ``(c, a, b, d)`` quadruples.
     """
+    from rdkit import Chem  # noqa: PLC0415
+
     pattern = Chem.MolFromSmarts(_ROTATABLE_SMARTS)
     matches = {
         tuple(sorted(int(value) for value in match))
@@ -247,12 +243,16 @@ def prepare_source(
     if isinstance(source, Atoms):
         return mol_from_atoms(source, int(charge)), source.copy()
     if isinstance(source, str):
+        from rdkit import Chem  # noqa: PLC0415
+
         molecule = Chem.MolFromSmiles(source)
         if molecule is None:
             raise ValueError(f"Cannot parse the SMILES {source!r}.")
         molecule = Chem.AddHs(molecule)
         embed(molecule, int(seed))
         return molecule, to_ase(molecule)
+    from rdkit import Chem  # noqa: PLC0415
+
     molecule = Chem.Mol(source)  # type: ignore[arg-type]
     if molecule is None:
         raise ValueError("The molecule must not be None.")
@@ -271,6 +271,8 @@ def smiles_from_mol(mol: Any) -> str:
     Returns:
         str: The SMILES string.
     """
+    from rdkit import Chem  # noqa: PLC0415
+
     return Chem.MolToSmiles(Chem.RemoveHs(mol))
 
 

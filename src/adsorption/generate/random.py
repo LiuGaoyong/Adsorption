@@ -28,6 +28,7 @@ and the first ``n`` draws of a component do not depend on how many follow.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -69,6 +70,83 @@ def _uniform(seed: tuple[int, ...], count: int) -> np.ndarray:
     return np.random.default_rng(seed).random(rounded)[: int(count)]
 
 
+@dataclass
+class _DrawStream:
+    """Sequential block cursor over the three RNG streams of a component."""
+
+    key: tuple[int, int, int]
+    hemisphere: bool
+    normal: np.ndarray | None
+    fixed_orientation: bool
+    low: float
+    high: float
+    adaptive: bool
+    directions_rng: Any = None
+    quaternions_rng: Any = None
+    distances_rng: Any = None
+    block_id: int = -1
+    directions: np.ndarray | None = None
+    quaternions: np.ndarray | None = None
+    fractions: np.ndarray | None = None
+
+    def _skip_blocks(self, block_id: int) -> None:
+        self.directions_rng = np.random.default_rng((*self.key, 0))
+        self.quaternions_rng = (
+            None
+            if self.fixed_orientation
+            else np.random.default_rng((*self.key, 1))
+        )
+        self.distances_rng = np.random.default_rng((*self.key, 2))
+        skip = int(block_id) * _BLOCK
+        while skip > 0:
+            step = min(skip, 65536)
+            self.directions_rng.normal(size=(step, 3))
+            if self.quaternions_rng is not None:
+                self.quaternions_rng.normal(size=(step, 4))
+            self.distances_rng.random(step)
+            skip -= step
+
+    def _fill_block(self, block_id: int) -> None:
+        if self.directions_rng is None:
+            self._skip_blocks(0)
+        elif block_id != self.block_id + 1:
+            self._skip_blocks(block_id)
+        directions = self.directions_rng.normal(size=(_BLOCK, 3))
+        directions = directions / np.linalg.norm(directions, axis=1)[:, None]
+        if self.hemisphere and self.normal is not None:
+            directions[directions @ self.normal < 0.0] *= -1.0
+        if self.fixed_orientation:
+            quaternions = np.tile(_IDENTITY, (_BLOCK, 1))
+        else:
+            quaternions = self.quaternions_rng.normal(size=(_BLOCK, 4))
+            quaternions = quaternions / np.linalg.norm(
+                quaternions, axis=1
+            )[:, None]
+            quaternions[quaternions[:, 0] < 0.0] *= -1.0
+        fractions = self.distances_rng.random(_BLOCK)
+        self.block_id = int(block_id)
+        self.directions = directions
+        self.quaternions = quaternions
+        self.fractions = fractions
+
+    def row(self, draw: int) -> tuple[np.ndarray, np.ndarray, float]:
+        """Return ``(direction, quaternion, fraction)`` for one draw."""
+        block_id = int(draw) // _BLOCK
+        if block_id != self.block_id:
+            self._fill_block(block_id)
+        offset = int(draw) % _BLOCK
+        direction = self.directions[offset]
+        quaternion = self.quaternions[offset]
+        fraction = float(self.fractions[offset])
+        if self.adaptive:
+            return direction, quaternion, fraction
+        return (
+            direction,
+            quaternion,
+            self.low + (self.high - self.low) * fraction,
+        )
+
+
 class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
     """Draw every trial configuration independently at random.
 
@@ -98,6 +176,53 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
         super().__init__(*args, **kwargs)
         self.seed = int(seed)
         self._draws: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._streams: dict[int, _DrawStream] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop cached random draws so pickling stays small for workers."""
+        state = dict(super().__getstate__())
+        state["_draws"] = {}
+        state["_streams"] = {}
+        return state
+
+    def _stream(self, position: int) -> _DrawStream:
+        """Return (and remember) the block cursor of one component."""
+        stream = self._streams.get(position)
+        if stream is None:
+            component = self._components[position]
+            bound = component.adsorbate
+            key = (
+                self.seed,
+                int(component.conformer),
+                int(component.site_index),
+            )
+            normal = (
+                np.asarray(component.site.normal, dtype=float)
+                if self.sampling.hemisphere
+                else None
+            )
+            low = float(np.min(bound.distances))
+            high = float(np.max(bound.distances))
+            stream = _DrawStream(
+                key=key,
+                hemisphere=bool(self.sampling.hemisphere),
+                normal=normal,
+                fixed_orientation=isinstance(
+                    bound.orientation, FixedRotation
+                ),
+                low=low,
+                high=high,
+                adaptive=bool(bound.adaptive),
+            )
+            self._streams[position] = stream
+        return stream
+
+    def _draw_row(
+        self, position: int, draw: int
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Return ``(direction, quaternion, distance)`` of one draw."""
+        direction, quaternion, value = self._stream(position).row(draw)
+        return direction, quaternion, float(value)
 
     def _component_draws(
         self,
@@ -162,9 +287,7 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
         component = self._components[position]
         bound = component.adsorbate
         draw = ((i - 1) * component.n_rot + (j - 1)) * component.n_d + (k - 1)
-        directions, quaternions, distances = self._component_draws(position)
-        direction = directions[draw]
-        quaternion = quaternions[draw]
+        direction, quaternion, distance = self._draw_row(position, draw)
 
         relative = (
             np.asarray(bound.rigid.atoms.positions, dtype=float)
@@ -177,37 +300,29 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
                 position, direction[None, :], body
             )
             low = float(lows[0])
-            distance = low + max(high - low, 0.0) * float(distances[draw])
+            # In adaptive mode ``_draw_row`` returns the [0, 1) fraction.
+            distance = low + max(high - low, 0.0) * float(distance)
             adaptive = {
                 "d_mode": "adaptive",
                 "d_lo": low,
                 "d_hi": float(high),
                 "blocked": bool(blocked[0]),
             }
-        else:
-            distance = float(distances[draw])
         target = np.asarray(component.site.center, dtype=float) + (
             distance * direction
         )
-        structure = self._template(position).copy()
         n_substrate = len(self.substrate)
-        structure.positions[n_substrate:] = target + body
+        structure = self._clone_with_adsorbate(
+            self._template(position), n_substrate, target + body
+        )
         meta: dict[str, Any] = {
-            "kind": "adsorption",
+            **self._static_meta(position),
             "sampling": "random",
             "seed": self.seed,
-            "site": int(component.site_index),
-            "site_core": [int(value) for value in component.site.core_indices],
-            "site_center": [
-                float(value) for value in np.asarray(component.site.center)
-            ],
-            "conformer": int(component.conformer),
-            "conformer_label": bound.rigid.label,
             "draw": int(draw),
             "direction": [float(value) for value in direction],
             "quaternion": [float(value) for value in quaternion],
             "distance": distance,
-            "n_substrate": int(n_substrate),
             "n_component": int(component.n_candidates),
             **adaptive,
         }

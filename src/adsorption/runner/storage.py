@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import gzip
 import json
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,10 +17,12 @@ from ase import Atoms
 from ase.db import connect
 from ase.io import write
 
+from adsorption._json import to_jsonable
 from adsorption.base import FilterStage, Trial
 from adsorption.base.pipeline import Record
-from adsorption.filters.relaxation import RELAXED_META_KEY
-from adsorption.generate import RandomConfigurationGenerator
+
+_RELAXED_META_KEY = "relaxed"
+"""Metadata key of relaxed structures (mirrors ``RELAXED_META_KEY``)."""
 
 _RECORD_MODES = ("all", "accepted", "none")
 _COMPRESSIONS = ("none", "gzip")
@@ -112,19 +113,7 @@ def _open_text(path: Path, compression: str):
 
 def _jsonable(value: Any) -> Any:
     """Convert NumPy and non-finite values into JSON-safe objects."""
-    if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, np.ndarray):
-        return _jsonable(value.tolist())
-    if isinstance(value, np.generic):
-        return _jsonable(value.item())
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    return value
+    return to_jsonable(value)
 
 
 def _detail_payload(detail: Any) -> Any:
@@ -154,7 +143,7 @@ def _record_payload(
     meta = {
         key: value
         for key, value in record.trial.meta.items()
-        if key != RELAXED_META_KEY
+        if key != _RELAXED_META_KEY
     }
     return {
         "index": int(record.trial.index),
@@ -188,7 +177,7 @@ def _accepted_atoms(record: Record) -> Atoms | None:
     atoms = record.trial.atoms.copy()
     atoms.calc = None
     meta = record.trial.meta
-    relaxed = meta.get(RELAXED_META_KEY)
+    relaxed = meta.get(_RELAXED_META_KEY)
     moved = False
     if isinstance(relaxed, Mapping):
         # The last relaxation tier left its relaxed structure; persist that
@@ -245,6 +234,73 @@ def _provenance(meta: Mapping[str, Any], index: int) -> dict[str, Any]:
     return data
 
 
+def _compact_row(
+    record: Record,
+    storage: _Storage,
+) -> tuple[
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | Atoms,
+    dict[str, Any],
+] | None:
+    """Return a compact accepted-structure payload without copying the slab.
+
+    When ``storage.structures == "adsorbate"`` and the substrate stayed
+    fixed, returns ``((numbers, positions, cell, pbc), data)`` for the
+    adsorbate atoms only, skipping both the full-slab ``Atoms.copy()`` and
+    ASE object pickling across worker processes. When the full structure is
+    required, returns ``(atoms, data)``.
+    """
+    if record.first_failed is not None:
+        return None
+    trial = record.trial
+    meta = trial.meta
+    atoms = trial.atoms
+    n_substrate = int(trial.natoms_substrate)
+    n_adsorbate = int(trial.natoms_adsorbate)
+    relaxed = meta.get(_RELAXED_META_KEY)
+    positions: np.ndarray | None = None
+    moved = False
+    if isinstance(relaxed, Mapping):
+        raw_pos = np.asarray(relaxed.get("positions"), dtype=float)
+        if raw_pos.shape == atoms.positions.shape:
+            positions = raw_pos
+            if n_substrate > 0:
+                shift = raw_pos[:n_substrate] - atoms.positions[:n_substrate]
+                moved = bool(np.abs(shift).max() > _SUBSTRATE_TOLERANCE)
+    data = _provenance(meta, trial.index)
+    if storage.structures == "adsorbate" and not moved:
+        data["n_substrate"] = n_substrate
+        data["natoms_adsorbate"] = n_adsorbate
+        ads_pos = (
+            np.array(positions[-n_adsorbate:], dtype=float, copy=True)
+            if positions is not None
+            else np.array(
+                atoms.positions[-n_adsorbate:], dtype=float, copy=True
+            )
+        )
+        ads_num = np.array(
+            atoms.numbers[-n_adsorbate:], dtype=np.int64, copy=True
+        )
+        cell = np.array(atoms.cell.array, dtype=float, copy=True)
+        pbc = np.array(atoms.pbc, dtype=bool, copy=True)
+        return (ads_num, ads_pos, cell, pbc), data
+    stored = atoms.copy()
+    stored.calc = None
+    if positions is not None:
+        stored.set_positions(positions)
+    stored.info = {}
+    return stored, data
+
+
+def _materialize_atoms(
+    payload: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | Atoms,
+) -> Atoms:
+    """Turn a compact tuple or ``Atoms`` into an :class:`ase.Atoms`."""
+    if isinstance(payload, Atoms):
+        return payload
+    numbers, positions, cell, pbc = payload
+    return Atoms(numbers=numbers, positions=positions, cell=cell, pbc=pbc)
+
+
 def _row_payload(
     atoms: Atoms,
     trial: Trial,
@@ -275,65 +331,49 @@ def _row_payload(
     return stored, data
 
 
-def _row_from_payload(
-    atoms: Atoms,
-    payload: Mapping[str, Any],
-    storage: _Storage,
-) -> tuple[Atoms, dict[str, Any]]:
-    """Return the database row of one accepted actor result."""
-    meta = payload.get("meta", {})
-    data = _provenance(meta, int(payload["index"]))
-    if not _adsorbate_only(atoms, storage):
-        stored = atoms.copy()
-        stored.info = {}
-        return stored, data
-    n_substrate = int(meta["n_substrate"])
-    n_adsorbate = len(atoms) - n_substrate
-    data["n_substrate"] = n_substrate
-    data["natoms_adsorbate"] = n_adsorbate
-    stored = atoms[-n_adsorbate:]
-    stored.info = {}
-    return stored, data
-
-
-def _merge_structures(
-    chunks: Sequence[Path],
-    path: Path,
-    skip: set[int] | None = None,
-) -> None:
-    """Merge the per-chunk databases into the campaign database.
-
-    Args:
-        chunks: The chunk databases, in candidate-index order.
-        path: The merged database.
-        skip: Candidate indices to leave out (global duplicates).
-    """
-    path.unlink(missing_ok=True)
-    if not chunks:
-        path.touch()
-        return
-    with connect(str(path)) as target:
-        for chunk in chunks:
-            if not chunk.exists():
-                continue
-            with connect(str(chunk)) as source:
-                for row in source.select():
-                    pairs = dict(row.key_value_pairs)
-                    if skip and int(pairs.get("index", -1)) in skip:
-                        continue
-                    target.write(row.toatoms(), key_value_pairs=pairs)
-
-
 def _placement_info(generator: Any) -> dict[str, Any]:
     """Return the campaign-level entries of every extended-XYZ frame.
 
     ``sampling`` is ``"product"`` (with the name of the direction ``grid``)
     or ``"random"`` (with the ``seed``).
     """
+    from adsorption.generate import (  # noqa: PLC0415
+        RandomConfigurationGenerator,
+    )
+
     if isinstance(generator, RandomConfigurationGenerator):
         return {"sampling": "random", "seed": int(generator.seed)}
     grid = str(generator.sampling.signature().get("grid", ""))
     return {"sampling": "product", "grid": grid}
+
+
+def _row_to_xyz_frame(
+    row: Any,
+    substrate: Atoms,
+    n_substrate: int,
+    extra: Mapping[str, Any],
+) -> Atoms:
+    """Reconstruct one complete extended-XYZ frame from a database row."""
+    stored = row.toatoms()
+    data = dict(row.key_value_pairs)
+    if "natoms_adsorbate" in data:
+        atoms = substrate.copy()
+        atoms.extend(stored)
+    else:
+        atoms = stored
+    atoms.calc = None
+    atoms.constraints = []
+    info = {
+        key: value
+        for key, value in data.items()
+        if key not in {"natoms_adsorbate", "relaxed_energy"}
+    }
+    info["n_substrate"] = n_substrate
+    if "relaxed_energy" in data:
+        info["lj_energy"] = float(data["relaxed_energy"])
+    info.update(extra)
+    atoms.info = info
+    return atoms
 
 
 def _write_xyz(
@@ -342,13 +382,11 @@ def _write_xyz(
     substrate: Atoms,
     extra: Mapping[str, Any],
 ) -> int:
-    """Write the accepted structures as complete extended-XYZ frames.
+    """Stream accepted structures as complete extended-XYZ frames.
 
     Every frame holds the substrate atoms first and the adsorbate after
-    them. Its ``info`` carries the row data of the database (candidate
-    index, site, conformer, grid indices, anchor distance), ``n_substrate``,
-    the energy of the last relaxation tier as ``lj_energy`` when one ran,
-    and the entries of ``extra``.
+    them. Frames are streamed one at a time in candidate-index order so
+    peak memory stays O(1) even for tens of thousands of accepted structures.
 
     Args:
         database: The merged accepted-structure database.
@@ -361,33 +399,35 @@ def _write_xyz(
     """
     path.unlink(missing_ok=True)
     n_substrate = len(substrate)
-    frames: list[Atoms] = []
-    if database.exists() and database.stat().st_size > 0:
-        with connect(str(database)) as source:
-            for row in source.select():
-                stored = row.toatoms()
-                data = dict(row.key_value_pairs)
-                if "natoms_adsorbate" in data:
-                    atoms = substrate.copy()
-                    atoms.extend(stored)
-                else:
-                    atoms = stored
-                atoms.calc = None
-                atoms.constraints = []
-                info = {
-                    key: value
-                    for key, value in data.items()
-                    if key not in {"natoms_adsorbate", "relaxed_energy"}
-                }
-                info["n_substrate"] = n_substrate
-                if "relaxed_energy" in data:
-                    info["lj_energy"] = float(data["relaxed_energy"])
-                info.update(extra)
-                atoms.info = info
-                frames.append(atoms)
-    frames.sort(key=lambda atoms: int(atoms.info.get("index", 0)))
-    if frames:
-        write(str(path), frames, format="extxyz")
-    else:
+    if not (database.exists() and database.stat().st_size > 0):
         path.touch()
-    return len(frames)
+        return 0
+    order: list[tuple[int, int]] = []
+    already_ordered = True
+    last_index: int | None = None
+    with connect(str(database), use_lock_file=False) as source:
+        for row in source.select(columns=["id", "key_value_pairs"]):
+            idx = int(row.key_value_pairs.get("index", 0))
+            if last_index is not None and idx < last_index:
+                already_ordered = False
+            last_index = idx
+            order.append((idx, int(row.id)))
+        if not order:
+            path.touch()
+            return 0
+        with path.open("w", encoding="utf-8") as stream:
+            if already_ordered:
+                for row in source.select():
+                    frame = _row_to_xyz_frame(
+                        row, substrate, n_substrate, extra
+                    )
+                    write(stream, frame, format="extxyz")
+            else:
+                order.sort(key=lambda item: item[0])
+                for _, row_id in order:
+                    row = source.get(id=row_id)
+                    frame = _row_to_xyz_frame(
+                        row, substrate, n_substrate, extra
+                    )
+                    write(stream, frame, format="extxyz")
+    return len(order)

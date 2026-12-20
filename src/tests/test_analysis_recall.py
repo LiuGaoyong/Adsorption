@@ -253,3 +253,76 @@ def test_arms_are_summarised_over_rungs_and_seeds() -> None:
     # An arm that never reaches the target has no first-passage budget.
     short = analyse_runs({"deterministic/g1": both, "random/g1@1": top})
     assert short["arms"]["random"]["first_passage_budget"] is None
+
+
+def test_fingerprint_matches_ase_neighbor_list() -> None:
+    """PeriodicImageTree fingerprint matches ASE neighbor_list exactly."""
+    from ase import Atoms
+    from ase.build import add_adsorbate, fcc111, molecule
+    from ase.geometry import get_distances
+    from ase.neighborlist import neighbor_list
+
+    from adsorption.analysis.basins import _padded, fingerprint
+
+    def _ref_fingerprint(
+        atoms: Atoms, n_sub: int, r_cut: float = 6.0, length: int = 32
+    ) -> np.ndarray:
+        numbers = np.asarray(atoms.numbers, dtype=int)
+        ads_el = sorted(set(numbers[n_sub:].tolist()))
+        sub_el = sorted(set(numbers[:n_sub].tolist()))
+        first, second, dist = neighbor_list("ijd", atoms, float(r_cut))
+        cross = (first >= n_sub) & (second < n_sub)
+        first, second, dist = first[cross], second[cross], dist[cross]
+        blocks = [
+            _padded(
+                dist[(numbers[first] == a) & (numbers[second] == s)],
+                length,
+                r_cut,
+            )
+            for a in ads_el
+            for s in sub_el
+        ]
+        pos = atoms.positions[n_sub:]
+        inner = numbers[n_sub:]
+        if len(pos) > 1:
+            periodic = bool(np.any(atoms.pbc))
+            _, mat = get_distances(
+                pos,
+                cell=atoms.cell if periodic else None,
+                pbc=atoms.pbc if periodic else None,
+            )
+            rows, cols = np.triu_indices(len(pos), k=1)
+            vals = mat[rows, cols]
+            for i, left in enumerate(ads_el):
+                for right in ads_el[i:]:
+                    mask = ((inner[rows] == left) & (inner[cols] == right)) | (
+                        (inner[rows] == right) & (inner[cols] == left)
+                    )
+                    blocks.append(_padded(vals[mask], length, r_cut))
+        return np.concatenate(blocks)
+
+    rng = np.random.default_rng(42)
+    cases = []
+    for ortho in (True, False):
+        slab = fcc111(
+            "Cu", (3, 4 if ortho else 3, 2), vacuum=8.0, orthogonal=ortho
+        )
+        n_sub = len(slab)
+        add_adsorbate(slab, molecule("CH3OH"), 2.1, "ontop")
+        cases.append((slab, n_sub))
+        # Second call with same rigid substrate exercises cache hit.
+        shifted = slab.copy()
+        shifted.positions[n_sub:] += np.array([0.3, -0.2, 0.1])
+        cases.append((shifted, n_sub))
+        # Relaxed substrate (moved atoms).
+        moved = slab.copy()
+        moved.positions += rng.normal(scale=0.04, size=moved.positions.shape)
+        cases.append((moved, n_sub))
+    cluster = cases[0][0].copy()
+    cluster.pbc = False
+    cases.append((cluster, cases[0][1]))
+
+    for atoms, n_sub in cases:
+        got = fingerprint(atoms, n_sub, r_cut=6.0, length=32)
+        want = _ref_fingerprint(atoms, n_sub, r_cut=6.0, length=32)
+        assert np.allclose(got, want, atol=1e-12)

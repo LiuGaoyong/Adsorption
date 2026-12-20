@@ -6,6 +6,7 @@ potential is needed.
 
 import json
 import sys
+from pathlib import Path
 from types import ModuleType
 
 import numpy as np
@@ -205,8 +206,8 @@ def test_run_relax_writes_resumes_and_feeds_recall(tmp_path) -> None:
     assert (tmp_path / "analysis" / "recall.csv").exists()
 
 
-def _engine_energies(tmp_path, engine: str) -> list[float]:
-    """Relax four frames with one engine and return their energies."""
+def _engine_energies(tmp_path, engine: str) -> tuple[list[float], dict]:
+    """Relax four frames with one engine and return energies and references."""
     frames = []
     for index, shift in enumerate((0.0, 0.2, 0.4, 1.28)):
         atoms, _ = slab_with_co(shift=shift)
@@ -222,6 +223,7 @@ def _engine_energies(tmp_path, engine: str) -> list[float]:
         n_jobs=2,
         engine=engine,
         cpus_per_actor=1,
+        reference=True,
     )
     assert summary["engine"] == engine
     if engine == "ray":
@@ -229,13 +231,35 @@ def _engine_energies(tmp_path, engine: str) -> list[float]:
         assert summary["cpus_per_actor"] == 1
     relaxed = load_run(tmp_path / engine)
     assert [atoms.info["frame"] for atoms in relaxed] == [0, 1, 2, 3]
-    return [atoms.info[ENERGY_KEY] for atoms in relaxed]
+    references = json.loads(
+        (tmp_path / engine / "references.json").read_text()
+    )
+    return [atoms.info[ENERGY_KEY] for atoms in relaxed], references
+
+
+def _assert_references_close(left: dict, right: dict) -> None:
+    """Assert two reference-energy records agree numerically."""
+    assert set(left["substrate"]) == set(right["substrate"])
+    for key in left["substrate"]:
+        assert left["substrate"][key] == pytest.approx(
+            right["substrate"][key], abs=1e-8
+        )
+    assert set(left["adsorbate"]) == set(right["adsorbate"])
+    for key in left["adsorbate"]:
+        assert left["adsorbate"][key] == pytest.approx(
+            right["adsorbate"][key], abs=1e-8
+        )
+    assert left["adsorbate_min"] == pytest.approx(
+        right["adsorbate_min"], abs=1e-8
+    )
 
 
 def test_joblib_matches_serial(tmp_path) -> None:
     """Joblib workers give the serial records, in frame order."""
-    serial = _engine_energies(tmp_path, "serial")
-    assert np.allclose(_engine_energies(tmp_path, "joblib"), serial, atol=1e-8)
+    serial, serial_refs = _engine_energies(tmp_path, "serial")
+    parallel, parallel_refs = _engine_energies(tmp_path, "joblib")
+    assert np.allclose(parallel, serial, atol=1e-8)
+    _assert_references_close(serial_refs, parallel_refs)
 
 
 # Ray leaves log files of its helper processes open at shutdown, which the
@@ -245,8 +269,10 @@ def test_ray_matches_serial(tmp_path) -> None:
     """Ray actors give the serial records, in frame order."""
     if not _ray_available():
         pytest.skip("ray is not installed")
-    serial = _engine_energies(tmp_path, "serial")
-    assert np.allclose(_engine_energies(tmp_path, "ray"), serial, atol=1e-8)
+    serial, serial_refs = _engine_energies(tmp_path, "serial")
+    parallel, parallel_refs = _engine_energies(tmp_path, "ray")
+    assert np.allclose(parallel, serial, atol=1e-8)
+    _assert_references_close(serial_refs, parallel_refs)
 
 
 def test_engine_resolution() -> None:
@@ -354,3 +380,69 @@ def test_nequip_calculator_is_built_lazily(monkeypatch) -> None:
     with pytest.raises(ValueError):
         build_calculator("no-such-backend")
     _CACHE.clear()
+
+
+def test_jsonable_handles_nan_inf_and_path(tmp_path: Path) -> None:
+    """Non-finite floats and Path values serialise as strict JSON."""
+    from adsorption.relax.relax import _jsonable
+
+    payload = {
+        "energy": float("nan"),
+        "upper": float("inf"),
+        "out": tmp_path / "run",
+        "vec": np.array([1.0, float("-inf")]),
+    }
+    encoded = json.dumps(_jsonable(payload), allow_nan=False)
+    decoded = json.loads(encoded)
+    assert decoded["energy"] == "nan"
+    assert decoded["upper"] == "inf"
+    assert decoded["out"] == str(tmp_path / "run")
+    assert decoded["vec"] == [1.0, "-inf"]
+
+
+def test_joblib_unordered_preserves_order_with_heterogeneous_frames(
+    tmp_path: Path,
+) -> None:
+    """Joblib unordered streaming writes frames back in exact input order."""
+    frames = []
+    for idx in range(4):
+        atoms, n_sub = slab_with_co(height=1.5 if idx == 0 else 2.1 + 0.1 * idx)
+        atoms.info["n_substrate"] = n_sub
+        frames.append(atoms)
+    input_path = tmp_path / "accepted.xyz"
+    write(str(input_path), frames, format="extxyz")
+    settings = RelaxSettings(
+        calculator="emt", fmax=0.05, max_steps=15, fix_substrate=True
+    )
+    serial = run_relax(
+        [input_path],
+        tmp_path / "serial",
+        settings=settings,
+        n_jobs=1,
+        engine="serial",
+        resume=False,
+    )
+    par = run_relax(
+        [input_path],
+        tmp_path / "joblib",
+        settings=settings,
+        n_jobs=2,
+        engine="joblib",
+        resume=False,
+    )
+    assert par["n_relaxed"] == serial["n_relaxed"] == 4
+    s_lines = [
+        json.loads(line)
+        for line in (tmp_path / "serial" / "relax.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    p_lines = [
+        json.loads(line)
+        for line in (tmp_path / "joblib" / "relax.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert [row["frame"] for row in p_lines] == [0, 1, 2, 3]
+    for left, right in zip(s_lines, p_lines, strict=True):
+        assert np.isclose(left["energy"], right["energy"], atol=1e-6)

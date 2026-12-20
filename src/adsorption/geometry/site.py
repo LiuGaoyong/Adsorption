@@ -23,10 +23,23 @@ from adsorption.geometry.constants import (
     default_scale,
     default_skin,
 )
-from adsorption.geometry.mic import displacements_mic
+from adsorption.geometry.mic import (
+    displacements_mic,
+    is_periodic,
+    lattice_shifts,
+)
 from adsorption.geometry.shell import first_neighbor_shell, mean_mic
 
 __all__ = ["SiteGeometry", "build_site"]
+
+
+def _lattice_shifts(
+    cell: np.ndarray,
+    pbc: np.ndarray | None,
+    reach: float,
+) -> np.ndarray:
+    """Return translations covering all periodic images within ``reach``."""
+    return lattice_shifts(cell, pbc, reach)
 
 
 @dataclass(frozen=True)
@@ -157,13 +170,51 @@ class SiteGeometry:
                 site centre, so that no outward direction exists.
         """
         center = np.asarray(self.center, dtype=float)
-        cloud = np.vstack(
-            (
-                np.asarray(self.core_positions, dtype=float),
-                np.asarray(self.neighbor_positions, dtype=float),
+        core_pos = np.asarray(self.core_positions, dtype=float)
+        nbr_pos = np.asarray(self.neighbor_positions, dtype=float)
+        if is_periodic(self.cell, self.pbc):
+            assert self.cell is not None
+            core_rel = displacements_mic(core_pos - center, self.cell, self.pbc)
+            core_cov = np.asarray(
+                COV_R[np.asarray(self.core_numbers, dtype=int)], dtype=float
             )
-        )
-        offsets = displacements_mic(cloud - center, self.cell, self.pbc)
+            nbr_cov = np.asarray(
+                COV_R[np.asarray(self.neighbor_numbers, dtype=int)], dtype=float
+            )
+            base_rel = displacements_mic(
+                np.vstack((core_pos, nbr_pos)) - center, self.cell, self.pbc
+            )
+            base_cov = np.concatenate((core_cov, nbr_cov))
+            max_core_r = float(np.linalg.norm(core_rel, axis=1).max())
+            reach = (
+                max_core_r
+                + float(core_cov.max())
+                + float(base_cov.max())
+                + float(self.delta_nbr)
+            )
+            shifts = _lattice_shifts(self.cell, self.pbc, reach)
+            cand_rel = (
+                base_rel[None, :, :] + shifts[:, None, :]
+            ).reshape(-1, 3)
+            cand_cov = np.tile(base_cov, len(shifts))
+            diff = np.linalg.norm(
+                cand_rel[:, None, :] - core_rel[None, :, :], axis=-1
+            )
+            not_core = diff.min(axis=1) > 1e-5
+            cutoff = (
+                cand_cov[:, None]
+                + core_cov[None, :]
+                + float(self.delta_nbr)
+            )
+            bonded = np.any(diff < cutoff, axis=1) & not_core
+            if np.any(bonded):
+                offsets = np.vstack((core_rel, cand_rel[bonded]))
+            else:
+                cloud = np.vstack((core_pos, nbr_pos))
+                offsets = displacements_mic(cloud - center, self.cell, self.pbc)
+        else:
+            cloud = np.vstack((core_pos, nbr_pos))
+            offsets = cloud - center
         vector = -offsets.mean(axis=0)
         norm = float(np.linalg.norm(vector))
         if norm < 1e-6:
@@ -183,13 +234,15 @@ def build_site(
     scale: float | None = None,
     skin: float | None = None,
     delta_nbr: float = DELTA_NBR,
+    max_core_size: int | None = MAX_CORE_SIZE,
 ) -> SiteGeometry:
     """Build the geometry of one adsorption site.
 
     Args:
         atoms: Substrate structure.
         core: Core atom indices (one atom for a top site, two for a bridge,
-            three for a hollow).
+            three or four for a hollow, and any finite size ``|C_s| >= 1``
+            when ``max_core_size=None``).
         neighbors: First-neighbour shell indices. Detected from covalent radii
             when ``None``.
         origin: Optional ``graphatoms`` ``System``/``Cluster`` used for the
@@ -198,6 +251,8 @@ def build_site(
             in the manuscript for the core size.
         skin: Steric margin. Defaults to the tabulated value for the core size.
         delta_nbr: Neighbour-detection tolerance in Angstrom.
+        max_core_size: Upper cap on ``|C_s|``, or ``None`` for arbitrary finite
+            core size.
 
     Returns:
         SiteGeometry: The site geometry.
@@ -211,10 +266,10 @@ def build_site(
     core_array = np.unique(np.asarray(core, dtype=int))
     if core_array.size == 0:
         raise ValueError("The core set must not be empty.")
-    if core_array.size > MAX_CORE_SIZE:
+    if max_core_size is not None and core_array.size > int(max_core_size):
         raise ValueError(
             "The core size must be less than or equal to "
-            f"{MAX_CORE_SIZE}, got {core_array.size}."
+            f"{max_core_size}, got {core_array.size}."
         )
     if core_array[0] < 0 or core_array[-1] >= len(atoms):
         raise ValueError(

@@ -1,0 +1,124 @@
+# Changelog
+
+All notable releases of `adsorption` are linked to their corresponding
+[PyPI release history](https://pypi.org/project/adsorption/#history).
+
+## [0.3.3] - Unreleased
+
+### Added
+
+- **Local bipartite-cut BLISS motifs and two-level basin clustering**:
+  - `local_bliss_key`, `BasinDeduplicator(method="local_bliss", tau_f=...)`,
+    and `classify_motifs_and_basins`, backed by `graphatoms>=4.1.0`
+    (`SubstrateReference`, `local_adsorption_key`, `local_adsorption_keys`)
+    with optional `hbond_min_angle` and `pair_overrides` passthrough.
+- **Exact BLISS site symmetry reduction & orbit multiplicities**:
+  - `GraphAtomsSites(reduce_method="wl" | "bliss", active=...)` now passes
+    `reduce_method` and `return_orbits=True` to `GraphAtoms v4.1.0`, storing
+    orbit multiplicity on `SiteSpec.multiplicity`.
+- **Multi-GPU Ray relaxation**: `run_relax(..., gpus_per_actor=...)` and
+  `adsorption-relax run --gpus-per-actor`, plus parallel `reference=True`
+  reference-energy evaluation on joblib and Ray.
+- **Shared periodic-image and JSON utilities**: `PeriodicImageTree`,
+  `lattice_shifts`, and `wrap_positions_periodic` in `adsorption.geometry.mic`,
+  and unified `to_jsonable()` in `adsorption._json`.
+
+### Performance
+
+- **Cold start & thread control**: PEP 562 lazy top-level exports in
+  `adsorption` and `adsorption.analysis`, stdlib `blake2b` in
+  `canonical_key`, NumPy fast-path in `_quat`, deferred `torch` / `pymatgen` /
+  `rdkit` / `matplotlib` imports, immediate `threadpoolctl` thread limits, and
+  disabled Ray `uv run` runtime_env hook on local instances (worker cold start
+  reduced from ~5.1 s to <0.4 s).
+- **Parallel scaling (`runner/` & `relax/`)**:
+  - Local Ray skips `runtime_env` (inheriting thread limits via `os.environ`)
+    to eliminate the ~28x `runtime_env_agent` actor-spawn slowdown.
+  - Ray interval-tiled evaluation (`_FilterActor.evaluate_interval`) with
+    `n_actors` clamped to `len(ranges)`, adaptive fine tiling to remove
+    hemisphere load skew, decoupled reorder buffers, and compact adsorbate
+    payloads.
+  - Joblib streaming (`return_as="generator_unordered"` + reorder buffer),
+    persistent `loky` worker pool reuse across consecutive `run_config()`
+    calls via per-run cached generator files, single-writer SQLite
+    (`use_lock_file=False`), and O(1)-memory streaming `_write_xyz`.
+  - Persistent unordered `Parallel` in `relax._iter_joblib` without per-batch
+    barriers or per-frame `threadpoolctl` scans, plus single-handle
+    `relaxed.xyz` output.
+- **Single-core hot paths (zero numerical drift)**:
+  - `RigidSubstrateLJ` + `RigidSubstrateAdsorbateCalculator` with 2D KIM LJ
+    lookup tables, single periodic wrap, pickled scalar substrate self-energy
+    cache, zero-copy `LennardJonesScreenFilter`, and adsorbate-subspace BFGS
+    for `lj_prerelax` and fixed-substrate `LennardJonesEnergyFilter`.
+  - `analysis.basins.fingerprint` migrated from ASE `neighbor_list` to
+    `PeriodicImageTree` + `displacements_mic`.
+  - `base._fastkey` pre-sorted substrate rows with single wrap and
+    `np.searchsorted` linear merge; `AdsorptionConfigurationGenerator` fast
+    slab cloning supporting `tags` and `info`; `_bliss.py` delegated to
+    `graphatoms.rigid_substrate_bliss_key`.
+
+### Fixed
+
+- Global driver deduplication (`_GlobalDedup`) now honours `local_bliss`
+  `tau_f` continuous fingerprints across workers and strips the transient
+  fingerprint metadata before writing JSONL.
+- `random_quaternions` now samples the Haar-uniform distribution on SO(3)
+  (normalised standard Gaussian 4-vectors with `w >= 0`).
+- `FixRigidBody` in `OptimizedEnergyFilter` now references the actual starting
+  positions (`atoms.positions`) when `start_from="previous"`.
+- `RigidSubstrateLJ.energy_forces` handles `n_substrate == 0` without raising.
+- `utils.plot` defers matplotlib backend and cache directory setup until
+  `plot()` is called; `relax` serialises `NaN`/`Inf` and `Path` as strict JSON.
+- Upgraded dependency requirement to `graphatoms>=4.1.0`, moved `uv` config in
+  `pyproject.toml` to official PyPI, and aligned CI workflows with
+  `GraphAtoms`.
+
+## [0.3.2] - 2026-12-07
+
+- Split campaign runner into `runner/{config,build,storage,dedup_global,engines}`
+  and shared `_engines.py`.
+- Added fast array BLISS key (`_bliss.py`), split substrate `canonical_key`
+  (`_fastkey.py`), cached oblique-cell MIC reduction, and pipeline benchmarks
+  (`benchmarks/bench_pipeline.py`).
+- Consolidated example drivers under `examples/_shared/` and cluster templates
+  under `examples/dft-ref-case/`.
+
+## [0.3.1] - 2026-12-02
+
+- Added adaptive distance bounds (`d_mode="adaptive"`), `GeometricTolerance`
+  and `adsorption.system` GraphAtoms tolerance wrappers.
+
+## [0.3.0] - 2026-11-17
+
+- Added multi-site and flexible-adsorbate candidate spaces, Ray parallel
+  engine, `adsorption-relax`, `adsorption-light`, and basin recall analysis.
+
+## Earlier PyPI releases
+
+| Version | Release date (PyPI) |
+|---|---|
+| [0.2.0] | 2026-11-06 |
+| [0.1.2] | 2026-06-11 |
+| [0.1.1] | 2026-06-11 |
+| [0.1.0] | 2026-06-08 |
+| [0.0.6] | 2026-06-05 |
+| [0.0.5] | 2026-05-24 |
+| [0.0.4] | 2026-05-22 |
+| [0.0.3] | 2025-09-09 |
+| [0.0.2] | 2025-09-07 |
+| [0.0.1] | 2025-07-30 |
+
+[0.3.3]: https://github.com/LiuGaoyong/Adsorption/compare/v0.3.2...HEAD
+[0.3.2]: https://pypi.org/project/adsorption/0.3.2/
+[0.3.1]: https://pypi.org/project/adsorption/0.3.1/
+[0.3.0]: https://pypi.org/project/adsorption/0.3.0/
+[0.2.0]: https://pypi.org/project/adsorption/0.2.0/
+[0.1.2]: https://pypi.org/project/adsorption/0.1.2/
+[0.1.1]: https://pypi.org/project/adsorption/0.1.1/
+[0.1.0]: https://pypi.org/project/adsorption/0.1.0/
+[0.0.6]: https://pypi.org/project/adsorption/0.0.6/
+[0.0.5]: https://pypi.org/project/adsorption/0.0.5/
+[0.0.4]: https://pypi.org/project/adsorption/0.0.4/
+[0.0.3]: https://pypi.org/project/adsorption/0.0.3/
+[0.0.2]: https://pypi.org/project/adsorption/0.0.2/
+[0.0.1]: https://pypi.org/project/adsorption/0.0.1/

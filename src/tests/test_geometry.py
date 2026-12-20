@@ -376,3 +376,34 @@ def test_conformer_pruning_and_congruence() -> None:
     assert kept[0] is water and kept[1] is rotated
     with pytest.raises(ValueError):
         prune_by_energy(adsorbates, [0.0], window=0.1)
+
+
+def test_small_supercell_periodic_normal_and_include_normal() -> None:
+    """3x3 fcc(111) hollow normals match infinite-crystal C3v symmetry and include_normal anchors n_s."""
+    from ase.build import fcc111
+    from adsorption.generate import AdsorptionConfigurationGenerator, Sampling
+    from adsorption.generate.adsorbate import SingleAdsorbate
+    from adsorption.geometry import ExplicitSites
+
+    slab3 = fcc111("Cu", size=(3, 3, 4), a=3.626, vacuum=10.0)
+    # Build both an interior triangle [27, 28, 30] and a cell-boundary-straddling triangle [27, 29, 32]
+    for tri in ([27, 28, 30], [27, 29, 32]):
+        hollow_site = build_site(slab3, tri)
+        assert np.allclose(hollow_site.normal, [0.0, 0.0, 1.0], atol=1e-12)
+    tri = [27, 29, 32]
+    t0 = 27
+
+    gen = AdsorptionConfigurationGenerator(
+        slab3,
+        ExplicitSites([[t0], tri]),
+        SingleAdsorbate(molecule("O")),
+        sampling=Sampling(
+            n_oa=7, n_rot=1, n_d=1, hemisphere=True, include_normal=True, d_mode="adaptive"
+        ),
+    )
+    # First direction of every site is anchored at exact site normal
+    for comp in gen._components:
+        assert np.allclose(comp.adsorbate.directions[0], comp.site.normal, atol=1e-12)
+    first_pose = gen.trial(1)
+    assert first_pose.index == 1
+

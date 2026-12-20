@@ -15,18 +15,30 @@ Conventions for AI coding agents working in this repository.
 - **Prefer the uv virtual environment** (`.venv`):
   - install / sync: `uv sync --all-groups`
   - run: `uv run pytest`, `uv run ruff check src`, `uv run adsorption-run ...`
-  - after a dependency change: `uv lock`
+  - keep `pyproject.toml` and `uv.lock` on official PyPI (never hardcode
+    third-party mirrors in `pyproject.toml`; use `UV_DEFAULT_INDEX` or
+    `~/.config/uv/uv.toml` locally if needed).
 - **Use pixi only for `pixi lock`**, to refresh `pixi.lock`. Do not run
-  `pixi install`, `pixi run` or `pixi shell`. A dependency change edits both
-  `[project].dependencies` and `[tool.pixi.dependencies]` in `pyproject.toml`,
-  followed by `uv lock` and `pixi lock`.
+  `pixi install`, `pixi run` or `pixi shell`. Whenever `pyproject.toml`
+  changes — including **bumping `[project].version`** or modifying
+  dependencies (editing both `[project].dependencies` and `[tool.pixi.*]`) —
+  run **both `uv lock` and `pixi lock`** in the same change so both lockfiles
+  stay in sync.
+- **Keep `CHANGELOG.md` synchronized with PyPI releases.** Whenever updating
+  `CHANGELOG.md`, verify published releases against PyPI
+  (`https://pypi.org/pypi/adsorption/json`) so released version headings,
+  release dates (`YYYY-MM-DD`), and PyPI links
+  (`https://pypi.org/project/adsorption/<version>/`) match actual PyPI
+  releases, while pending work stays under the planned next version /
+  `Unreleased` heading.
 
 ## Project overview
 
 `adsorption` enumerates, screens, deduplicates and relaxes adsorption
 configurations on top of ASE. Python 3.12-3.13, build backend `uv_build`.
 Core dependencies: `arrayff>=0.2` (neighbour lists, Lennard-Jones, optimizers)
-and `graphatoms>=4.0` (graphs and systems, Array API, RDKit helpers).
+and `graphatoms>=4.1.0` (graphs and systems, local adsorption keys, Array API,
+RDKit helpers).
 
 Sources live in `src/adsorption`, tests in `src/tests`:
 
@@ -36,8 +48,9 @@ Sources live in `src/adsorption`, tests in `src/tests`:
 | `geometry/` | Pure geometry: `mic` (cached cell reduction for oblique cells), distances, contacts, `site`, `site_sources`, `quaternion`, `rotation_sets`, grids. `rotation`, `rotations` and `sites` are deprecated aliases; do not import them in new code |
 | `generate/` | Candidate generation: `AdsorptionConfigurationGenerator`, random generator, sampling, rigid adsorbates |
 | `filters/` | `GeometryFilter` (per-substrate periodic-image cKDTree), energy and optimized-energy filters, Lennard-Jones wrappers, rigid-body constraint |
-| `dedup.py` | `TrialDeduplicator`, `BasinDeduplicator` (`method="bondlist"` by default, `"bliss"` optional), `bliss_key` |
-| `_bliss.py` | Array implementation of the graphatoms bliss key (byte-identical to `System.from_ase(..., parse_bonds=...).get_canonical_key("bliss", ...)`). `BondRule` mirrors graphatoms' `parse_bonds`: the raw covalent-radius rule (with a per-substrate bond cache) or a pymatgen `NearNeighbors` strategy (no cache) |
+| `dedup.py` | `TrialDeduplicator`, `BasinDeduplicator` (`method="bondlist"` by default, `"bliss"` and `"local_bliss"` optional), `bliss_key`, `local_bliss_key` |
+| `_bliss.py` | Thin wrapper around `graphatoms>=4.1.0` (`rigid_substrate_bliss_key` with second-sighting `SubstrateReference` caching, plus `BondRule` config parsing for `raw` and `pymatgen` rules) |
+| `_json.py` | Shared strict-JSON serializer (`to_jsonable`) for NumPy, `Path`, and non-finite floats |
 | `_engines.py` | Engine selection, thread limits and Ray start-up shared by `runner` and `relax` |
 | `runner/` | `config`, `build` (`build_generator`), `storage`, `dedup_global`, `engines` (joblib / Ray); `_run.py` holds `run_config` and the compatibility re-exports |
 | `relax/` | Batch relaxation (serial / joblib / Ray) and its CLI |
