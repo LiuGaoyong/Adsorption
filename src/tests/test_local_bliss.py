@@ -135,5 +135,24 @@ def test_graphatoms_sites_bliss_reduce_method() -> None:
         cu231
     )
     assert len(bliss_sites.specs) == 28
-    assert len(wl_sites.specs) >= len(bliss_sites.specs)
+    # 1-WL merges 2 non-isomorphic sites on Cu231; exact BLISS distinguishes 28.
+    assert len(wl_sites.specs) != len(bliss_sites.specs)
     assert bliss_sites.policy["reduce_method"] == "bliss"
+    assert sum(spec.multiplicity for spec in bliss_sites.specs) > len(
+        bliss_sites.specs
+    )
+
+
+def test_local_bliss_deduplicator_pickles_substrate_reference() -> None:
+    import pickle
+
+    slab = _cao_slab()
+    dedup = BasinDeduplicator(
+        e_tol=0.10,
+        method="local_bliss",
+        reference_substrate=slab,
+        tau_f=0.08,
+    )
+    restored = pickle.loads(pickle.dumps(dedup))
+    assert restored.reference_substrate is not None
+    assert len(restored.reference_substrate.numbers) == len(slab)

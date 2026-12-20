@@ -168,10 +168,10 @@ def start_ray(
     env_vars = {
         str(key): str(value) for key, value in (worker_env or {}).items()
     }
-    runtime_env: dict[str, Any] | None = (
-        {"env_vars": env_vars} if env_vars else None
-    )
     if address:
+        runtime_env: dict[str, Any] | None = (
+            {"env_vars": env_vars} if env_vars else None
+        )
         if runtime_env is not None:
             ray.init(
                 address=str(address),
@@ -198,6 +198,17 @@ def start_ray(
     num = int(num_cpus)
     if num >= 1:
         kwargs["num_cpus"] = num
-    if runtime_env is not None:
-        kwargs["runtime_env"] = runtime_env
-    ray.init(**kwargs)
+    # For a local Ray instance, workers inherit the driver environment
+    # directly; passing ``runtime_env={"env_vars": ...}`` disables Ray's
+    # pre-warmed worker pool and routes every actor through runtime_env_agent
+    # (adding several seconds per run). Set and restore ``os.environ`` instead.
+    previous = {key: os.environ.get(key) for key in env_vars}
+    try:
+        os.environ.update(env_vars)
+        ray.init(**kwargs)
+    finally:
+        for key, old in previous.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old

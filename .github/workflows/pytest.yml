@@ -1,22 +1,39 @@
 name: Test
 
 on:
-  pull_request:
   push:
     branches: [main]
+  pull_request:
+  workflow_call: # reused by wheel.yml
+
+permissions:
+  contents: read
 
 jobs:
-  test:
+  lint:
+    name: Ruff
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-      - run: uv run pytest -vv -s -nauto
-        shell: bash
-        env:
-          UV_INDEX: https://pypi.org/simple
-          UV_DEFAULT_INDEX: https://pypi.org/simple
-      - uses: actions/upload-artifact@v7
         with:
-          name: ci-test
-          path: src/test-results/*
+          enable-cache: true
+      - run: uv sync
+      - run: uv run ruff check src benchmarks --output-format github
+
+  test:
+    name: Pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync
+      - run: uv run pytest -o addopts="-rf" -n auto

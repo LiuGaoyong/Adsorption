@@ -115,14 +115,14 @@ def call_optimization(
         atoms.calc = calc
     assert atoms.calc is not None, "Please set calculator."
     atoms.calc.reset()
-    optimizer = _optimizer_class(method)(atoms, logfile=None)
-    converged = False
-    for _ in range(int(max_steps)):
-        converged = bool(optimizer.run(steps=1, fmax=float(fmax)))
+    def _check_finite() -> None:
         if not np.all(np.isfinite(atoms.positions)):
             raise RuntimeError(_ERROR_INFINITE_POSITION)
-        if converged:
-            break
+
+    optimizer = _optimizer_class(method)(atoms, logfile=None)
+    optimizer.attach(_check_finite)
+    converged = bool(optimizer.run(fmax=float(fmax), steps=int(max_steps)))
+    _check_finite()
     latest = atoms.copy()
     if isinstance(atoms.calc, Calculator):
         latest.calc = SinglePointCalculator(latest, **atoms.calc.results)
@@ -157,6 +157,7 @@ class SinglePointResult:
 
     atoms: Atoms
     converged: bool = True
+    energy: float | None = None
 
     @property
     def latest(self) -> Atoms:
@@ -467,7 +468,12 @@ class EnergyFilter(AdsorptionConfigurationFilterABC):
             return Verdict(False, float("nan"), "nan", None)
         self.calculator.reset()
         result = self._evaluate_atoms(trial)
-        energy = float(result.latest.get_potential_energy())
+        cached_energy = getattr(result, "energy", None)
+        energy = (
+            float(cached_energy)
+            if cached_energy is not None
+            else float(result.latest.get_potential_energy())
+        )
         return self._verdict(energy, cutoff, result)
 
     def signature(self) -> Mapping[str, Any]:

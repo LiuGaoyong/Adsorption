@@ -6,6 +6,7 @@ potential is needed.
 
 import json
 import sys
+from pathlib import Path
 from types import ModuleType
 
 import numpy as np
@@ -379,3 +380,69 @@ def test_nequip_calculator_is_built_lazily(monkeypatch) -> None:
     with pytest.raises(ValueError):
         build_calculator("no-such-backend")
     _CACHE.clear()
+
+
+def test_jsonable_handles_nan_inf_and_path(tmp_path: Path) -> None:
+    """Non-finite floats and Path values serialise as strict JSON."""
+    from adsorption.relax.relax import _jsonable
+
+    payload = {
+        "energy": float("nan"),
+        "upper": float("inf"),
+        "out": tmp_path / "run",
+        "vec": np.array([1.0, float("-inf")]),
+    }
+    encoded = json.dumps(_jsonable(payload), allow_nan=False)
+    decoded = json.loads(encoded)
+    assert decoded["energy"] == "nan"
+    assert decoded["upper"] == "inf"
+    assert decoded["out"] == str(tmp_path / "run")
+    assert decoded["vec"] == [1.0, "-inf"]
+
+
+def test_joblib_unordered_preserves_order_with_heterogeneous_frames(
+    tmp_path: Path,
+) -> None:
+    """Joblib unordered streaming writes frames back in exact input order."""
+    frames = []
+    for idx in range(4):
+        atoms, n_sub = slab_with_co(height=1.5 if idx == 0 else 2.1 + 0.1 * idx)
+        atoms.info["n_substrate"] = n_sub
+        frames.append(atoms)
+    input_path = tmp_path / "accepted.xyz"
+    write(str(input_path), frames, format="extxyz")
+    settings = RelaxSettings(
+        calculator="emt", fmax=0.05, max_steps=15, fix_substrate=True
+    )
+    serial = run_relax(
+        [input_path],
+        tmp_path / "serial",
+        settings=settings,
+        n_jobs=1,
+        engine="serial",
+        resume=False,
+    )
+    par = run_relax(
+        [input_path],
+        tmp_path / "joblib",
+        settings=settings,
+        n_jobs=2,
+        engine="joblib",
+        resume=False,
+    )
+    assert par["n_relaxed"] == serial["n_relaxed"] == 4
+    s_lines = [
+        json.loads(line)
+        for line in (tmp_path / "serial" / "relax.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    p_lines = [
+        json.loads(line)
+        for line in (tmp_path / "joblib" / "relax.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert [row["frame"] for row in p_lines] == [0, 1, 2, 3]
+    for left, right in zip(s_lines, p_lines, strict=True):
+        assert np.isclose(left["energy"], right["energy"], atol=1e-6)

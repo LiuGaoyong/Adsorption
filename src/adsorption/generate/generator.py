@@ -28,7 +28,7 @@ import numpy as np
 from ase import Atoms
 
 from adsorption.base import AdsorptionConfigurationGeneratorABC, Trial
-from adsorption.generate._axes import _SiteAxis_And_AdsorbateAxis_Mixin
+from adsorption.generate._axes import _AxisExpansionMixin
 from adsorption.generate._component import (
     _Component,
     _decode,
@@ -85,7 +85,7 @@ def _is_default_anchor(anchor: Anchor | ResolvedAnchor) -> bool:
 
 
 class AdsorptionConfigurationGenerator(
-    _SiteAxis_And_AdsorbateAxis_Mixin,
+    _AxisExpansionMixin,
     AdsorptionConfigurationGeneratorABC,
 ):
     """Enumerate the trial configurations of a site and adsorbate ensemble.
@@ -294,19 +294,24 @@ class AdsorptionConfigurationGenerator(
         template: Atoms, n_substrate: int, ads_positions: np.ndarray
     ) -> Atoms:
         """Clone ``template`` with new adsorbate positions."""
-        if (
-            set(template.arrays) == {"numbers", "positions"}
-            and not template.constraints
-            and not template.info
-        ):
-            coords = template.positions.copy()
+        if not template.constraints and type(template) is Atoms:
+            structure = Atoms.__new__(Atoms)
+            coords = template.arrays["positions"].copy()
             coords[n_substrate:] = ads_positions
-            return Atoms(
-                numbers=template.numbers,
-                positions=coords,
-                cell=template.cell,
-                pbc=template.pbc,
-            )
+            arrays = {
+                name: arr.copy()
+                for name, arr in template.arrays.items()
+                if name != "positions"
+            }
+            arrays["positions"] = coords
+            structure.arrays = arrays
+            structure._cellobj = template._cellobj.copy()
+            structure._pbc = template._pbc.copy()
+            structure._constraints = []
+            structure._celldisp = template._celldisp.copy()
+            structure._calc = None
+            structure.info = dict(template.info) if template.info else {}
+            return structure
         structure = template.copy()
         structure.positions[n_substrate:] = ads_positions
         return structure

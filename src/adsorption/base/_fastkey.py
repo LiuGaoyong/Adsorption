@@ -67,15 +67,6 @@ def _pack_keys(rows: np.ndarray) -> np.ndarray | None:
     )
 
 
-def _unpack_bytes(keys: np.ndarray) -> bytes:
-    """Unpack sorted uint64 keys into little-endian int64 row bytes."""
-    out = np.empty((len(keys), 3), dtype="<i8")
-    out[:, 0] = keys >> np.uint64(_D_BITS + _Z_BITS)
-    out[:, 1] = (keys >> np.uint64(_D_BITS)) & np.uint64(_Z_MASK)
-    out[:, 2] = keys & np.uint64(_D_MASK)
-    return out.tobytes()
-
-
 class _SubstrateBlock:
     """The cached substrate rows and the image tree of one substrate."""
 
@@ -97,7 +88,7 @@ class _SubstrateBlock:
         self.owner = self.images.owner
         self.tree = self.images.tree
         self._sorted_cache: dict[
-            float, tuple[np.ndarray, np.ndarray | None]
+            float, tuple[np.ndarray, np.ndarray | None, bytes]
         ] = {}
 
     def wrap(self, positions: np.ndarray) -> np.ndarray:
@@ -106,53 +97,71 @@ class _SubstrateBlock:
 
     def sorted_rows(
         self, resolution: float
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        """Return pre-sorted quantised substrate rows and their packed keys."""
+    ) -> tuple[np.ndarray, np.ndarray | None, bytes]:
+        """Return pre-sorted quantised substrate rows, packed keys and bytes."""
         cached = self._sorted_cache.get(resolution)
         if cached is None:
             int_d = np.rint(self.distance / resolution).astype(np.int64)
             rows = np.column_stack([self.z_i, self.z_j, int_d])
             order = np.lexsort((rows[:, 2], rows[:, 1], rows[:, 0]))
-            rows = np.ascontiguousarray(rows[order])
+            rows = np.ascontiguousarray(rows[order], dtype="<i8")
             keys = _pack_keys(rows)
+            raw_bytes = rows.tobytes()
             if len(self._sorted_cache) >= _SORT_CACHE_LIMIT:
                 self._sorted_cache.clear()
-            cached = (rows, keys)
+            cached = (rows, keys, raw_bytes)
             self._sorted_cache[resolution] = cached
         return cached
 
     def cross(
-        self, adsorbate: np.ndarray
+        self, adsorbate: np.ndarray, *, wrapped: bool = False
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return substrate owner, distance and adsorbate of cross images."""
-        owner, ads, distance = self.images.query_raw(adsorbate)
+        owner, ads, distance = self.images.query_raw(
+            adsorbate, wrapped=wrapped
+        )
         return owner, distance, ads
 
     def internal(
-        self, adsorbate: np.ndarray
+        self, adsorbate: np.ndarray, *, wrapped: bool = False
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(i, j, d)`` of every adsorbate-adsorbate image pair."""
         # Wrapped points differ by less than one lattice vector per axis, the
         # bound the translation reach is sized for.
-        wrapped = self.wrap(adsorbate)
+        points = (
+            np.asarray(adsorbate, dtype=float)
+            if wrapped
+            else self.wrap(adsorbate)
+        )
+        m = len(points)
+        if m == 0:
+            empty = np.zeros(0, dtype=int)
+            return empty, empty, np.zeros(0, dtype=float)
         shifts = self.shifts
-        if self.inverse is not None and len(wrapped):
-            center = wrapped.mean(axis=0)
-            radius = float(
-                np.linalg.norm(wrapped - center, axis=1).max()
-            )
+        if self.inverse is not None:
+            center = points.mean(axis=0)
+            radius = float(np.linalg.norm(points - center, axis=1).max())
             keep = (
                 np.linalg.norm(shifts, axis=1)
                 <= self.cutoff + 2.0 * radius + 1e-9
             )
             shifts = shifts[keep]
-        delta = wrapped[None, :, :] - wrapped[:, None, :]
+        if len(shifts) == 1 and np.all(shifts[0] == 0.0):
+            if m == 1:
+                empty = np.zeros(0, dtype=int)
+                return empty, empty, np.zeros(0, dtype=float)
+            delta = points[None, :, :] - points[:, None, :]
+            distance = np.linalg.norm(delta, axis=-1)
+            mask = (distance < self.cutoff) & ~np.eye(m, dtype=bool)
+            i, j = np.nonzero(mask)
+            return i, j, distance[i, j]
+        delta = points[None, :, :] - points[:, None, :]
         vectors = delta[None, :, :, :] + shifts[:, None, None, :]
         distance = np.linalg.norm(vectors, axis=-1)
         mask = distance < self.cutoff
         zero = np.all(shifts == 0.0, axis=1)
         if np.any(zero):
-            eye = np.eye(len(wrapped), dtype=bool)
+            eye = np.eye(m, dtype=bool)
             mask[zero] &= ~eye
         s, i, j = np.nonzero(mask)
         return i, j, distance[s, i, j]
@@ -225,12 +234,14 @@ def pair_rows(
         return _full_rows(atoms, cutoff)
     numbers = np.asarray(atoms.numbers, dtype=np.int64)
     z_ads = numbers[n_substrate:]
-    adsorbate = np.asarray(atoms.positions[n_substrate:], dtype=float)
+    wrapped_ads = block.wrap(
+        np.asarray(atoms.positions[n_substrate:], dtype=float)
+    )
 
-    owner, d_cross, ads = block.cross(adsorbate)
+    owner, d_cross, ads = block.cross(wrapped_ads, wrapped=True)
     z_sub = block.numbers[owner]
     z_cross = z_ads[ads]
-    i, j, d_ads = block.internal(adsorbate)
+    i, j, d_ads = block.internal(wrapped_ads, wrapped=True)
     z_i = np.concatenate([block.z_i, z_sub, z_cross, z_ads[i]])
     z_j = np.concatenate([block.z_j, z_cross, z_sub, z_ads[j]])
     distance = np.concatenate([block.distance, d_cross, d_cross, d_ads])
@@ -254,28 +265,45 @@ def sorted_payload(
         return None
     numbers = np.asarray(atoms.numbers, dtype=np.int64)
     z_ads = numbers[n_substrate:]
-    adsorbate = np.asarray(atoms.positions[n_substrate:], dtype=float)
+    wrapped_ads = block.wrap(
+        np.asarray(atoms.positions[n_substrate:], dtype=float)
+    )
 
-    owner, d_cross, ads = block.cross(adsorbate)
+    owner, d_cross, ads = block.cross(wrapped_ads, wrapped=True)
     z_sub = block.numbers[owner]
     z_cross = z_ads[ads]
-    i, j, d_ads = block.internal(adsorbate)
+    i, j, d_ads = block.internal(wrapped_ads, wrapped=True)
     extra_d = np.concatenate([d_cross, d_cross, d_ads])
+    sub_rows, sub_keys, sub_bytes = block.sorted_rows(resolution)
+    n_extra = len(extra_d)
+    if n_extra == 0:
+        return sub_bytes
     extra_z_i = np.concatenate([z_sub, z_cross, z_ads[i]])
     extra_z_j = np.concatenate([z_cross, z_sub, z_ads[j]])
     extra_int = np.rint(extra_d / resolution).astype(np.int64)
-    extra_rows = np.column_stack([extra_z_i, extra_z_j, extra_int])
-    sub_rows, sub_keys = block.sorted_rows(resolution)
-    if len(extra_rows):
-        extra_order = np.lexsort(
-            (extra_rows[:, 2], extra_rows[:, 1], extra_rows[:, 0])
-        )
-        extra_rows = extra_rows[extra_order]
+    extra_rows = np.column_stack([extra_z_i, extra_z_j, extra_int]).astype(
+        "<i8", copy=False
+    )
     extra_keys = _pack_keys(extra_rows)
     if sub_keys is not None and extra_keys is not None:
-        keys = np.concatenate([sub_keys, extra_keys])
-        keys = np.sort(keys, kind="stable")
-        return _unpack_bytes(keys)
+        order = np.argsort(extra_keys, kind="stable")
+        extra_keys = extra_keys[order]
+        extra_rows = extra_rows[order]
+        total = len(sub_rows) + n_extra
+        dst_extra = (
+            np.searchsorted(sub_keys, extra_keys, side="left")
+            + np.arange(n_extra)
+        )
+        mask = np.ones(total, dtype=bool)
+        mask[dst_extra] = False
+        merged = np.empty((total, 3), dtype="<i8")
+        merged[mask] = sub_rows
+        merged[dst_extra] = extra_rows
+        return merged.tobytes()
+    extra_order = np.lexsort(
+        (extra_rows[:, 2], extra_rows[:, 1], extra_rows[:, 0])
+    )
+    extra_rows = extra_rows[extra_order]
     all_rows = np.concatenate([sub_rows, extra_rows])
     if len(all_rows):
         order = np.lexsort(

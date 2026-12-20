@@ -420,3 +420,61 @@ def test_rigid_substrate_lj_matches_arrayff() -> None:
         forces[len(slab) :], reference_forces[len(slab) :], atol=1e-8
     )
 
+
+def test_rigid_substrate_lj_empty_substrate() -> None:
+    """RigidSubstrateLJ handles n_substrate == 0 without failing."""
+    from arrayff.interfaces.ase import ArrayFFCalculator
+    from ase.build import molecule
+
+    from adsorption.filters.lennardjones import RigidSubstrateLJ
+
+    ads = molecule("CH3CH2OH")
+    ads.pbc = False
+    ref_atoms = ads.copy()
+    ref_atoms.calc = ArrayFFCalculator("lj")
+    ref_energy = float(ref_atoms.get_potential_energy())
+    ref_forces = ref_atoms.get_forces()
+
+    evaluator = RigidSubstrateLJ()
+    energy, forces = evaluator.energy_forces(ads, 0, need_forces=True)
+    assert forces is not None
+    assert np.isclose(energy, ref_energy, atol=1e-10)
+    assert np.allclose(forces, ref_forces, atol=1e-8)
+
+
+def test_adsorbate_only_lj_prerelax_matches_full_slab() -> None:
+    """Adsorbate-only BFGS matches full-slab FixAtoms BFGS trajectory."""
+    from ase.build import add_adsorbate, fcc111, molecule
+    from ase.constraints import FixAtoms
+    from ase.optimize import BFGS
+
+    from adsorption.filters.lennardjones import (
+        RigidSubstrateLJ,
+        RigidSubstrateLJCalculator,
+    )
+    from adsorption.filters.rigid import FixRigidBody
+    from adsorption.relax.relax import RelaxSettings, lj_prerelax
+
+    slab = fcc111("Cu", (3, 3, 2), vacuum=8.0)
+    ads = molecule("H2O")
+    add_adsorbate(slab, ads, 2.2, "ontop")
+    n_sub = len(slab) - len(ads)
+
+    full = slab.copy()
+    full.constraints = [
+        FixAtoms(indices=np.arange(n_sub)),
+        FixRigidBody(np.arange(n_sub, len(full)), full.positions[n_sub:]),
+    ]
+    full.calc = RigidSubstrateLJCalculator(RigidSubstrateLJ(), n_sub)
+    opt = BFGS(full, logfile=None)
+    opt.run(fmax=0.05, steps=40)
+    ref_energy = float(full.get_potential_energy())
+
+    fast = slab.copy()
+    rec = lj_prerelax(
+        fast, n_sub, RelaxSettings(lj_fmax=0.05, lj_max_steps=40)
+    )
+    assert rec["lj_steps"] == opt.nsteps
+    assert np.isclose(rec["lj_energy"], ref_energy, atol=1e-6)
+    assert np.allclose(fast.positions, full.positions, atol=1e-5)
+

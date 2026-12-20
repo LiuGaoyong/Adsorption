@@ -30,10 +30,54 @@ from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import get_distances
-from ase.neighborlist import neighbor_list
+
+from adsorption.geometry.mic import (
+    PeriodicImageTree,
+    displacements_mic,
+    is_periodic,
+)
 
 __all__ = ["classify_motifs_and_basins", "cluster_minima", "fingerprint"]
+
+_FP_TREE_CACHE: dict[tuple[bytes, bytes, bytes, float], PeriodicImageTree] = {}
+_FP_TREE_SEEN: set[tuple[bytes, bytes, bytes, float]] = set()
+_FP_TREE_LIMIT = 16
+
+
+def _substrate_tree(
+    positions: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    r_cut: float,
+) -> PeriodicImageTree:
+    """Return a periodic image tree over substrate atoms, caching rigid ones.
+
+    Uses a second-sighting guard so relaxed structures whose substrate atoms
+    move on every frame never pollute the cache, while rigid-substrate
+    campaigns reuse the KD-tree across thousands of frames.
+    """
+    sub_pos = np.ascontiguousarray(positions, dtype=np.float64)
+    cell_arr = np.ascontiguousarray(cell, dtype=np.float64)
+    pbc_arr = np.ascontiguousarray(pbc, dtype=bool)
+    key = (
+        sub_pos.tobytes(),
+        cell_arr.tobytes(),
+        pbc_arr.tobytes(),
+        float(r_cut),
+    )
+    tree = _FP_TREE_CACHE.get(key)
+    if tree is not None:
+        return tree
+    tree = PeriodicImageTree(sub_pos, cell_arr, pbc_arr, float(r_cut))
+    if key in _FP_TREE_SEEN:
+        if len(_FP_TREE_CACHE) >= _FP_TREE_LIMIT:
+            _FP_TREE_CACHE.clear()
+        _FP_TREE_CACHE[key] = tree
+    else:
+        if len(_FP_TREE_SEEN) >= 4 * _FP_TREE_LIMIT:
+            _FP_TREE_SEEN.clear()
+        _FP_TREE_SEEN.add(key)
+    return tree
 
 
 def _padded(values: np.ndarray, length: int, r_cut: float) -> np.ndarray:
@@ -76,33 +120,44 @@ def fingerprint(
     if not np.isfinite(r_cut) or r_cut <= 0.0 or int(length) < 1:
         raise ValueError("r_cut and length must be positive.")
     numbers = np.asarray(atoms.numbers, dtype=int)
-    ads_elements = sorted(set(numbers[n_substrate:].tolist()))
-    sub_elements = sorted(set(numbers[:n_substrate].tolist()))
+    sub_numbers = numbers[:n_substrate]
+    ads_numbers = numbers[n_substrate:]
+    ads_elements = sorted(set(ads_numbers.tolist()))
+    sub_elements = sorted(set(sub_numbers.tolist()))
 
-    first, second, distance = neighbor_list("ijd", atoms, float(r_cut))
-    cross = (first >= n_substrate) & (second < n_substrate)
-    first, second, distance = first[cross], second[cross], distance[cross]
+    cell = np.asarray(atoms.cell.array, dtype=float)
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    sub_pos = np.asarray(atoms.positions[:n_substrate], dtype=float)
+    ads_pos = np.asarray(atoms.positions[n_substrate:], dtype=float)
+
+    tree = _substrate_tree(sub_pos, cell, pbc, float(r_cut))
+    owner, ads_idx, distance = tree.query_raw(ads_pos)
+    if len(distance):
+        within = distance < float(r_cut)
+        owner = owner[within]
+        ads_idx = ads_idx[within]
+        distance = distance[within]
+    hit_sub_z = sub_numbers[owner]
+    hit_ads_z = ads_numbers[ads_idx]
+
     blocks: list[np.ndarray] = []
     for ads in ads_elements:
         for sub in sub_elements:
-            mask = (numbers[first] == ads) & (numbers[second] == sub)
+            mask = (hit_ads_z == ads) & (hit_sub_z == sub)
             blocks.append(_padded(distance[mask], length, r_cut))
 
-    positions = atoms.positions[n_substrate:]
-    inner = numbers[n_substrate:]
-    if len(positions) > 1:
-        periodic = bool(np.any(atoms.pbc))
-        _, matrix = get_distances(
-            positions,
-            cell=atoms.cell if periodic else None,
-            pbc=atoms.pbc if periodic else None,
-        )
-        rows, cols = np.triu_indices(len(positions), k=1)
-        values = matrix[rows, cols]
+    if len(ads_pos) > 1:
+        rows, cols = np.triu_indices(len(ads_pos), k=1)
+        delta = ads_pos[cols] - ads_pos[rows]
+        if is_periodic(cell, pbc):
+            delta = displacements_mic(delta, cell, pbc)
+        values = np.linalg.norm(delta, axis=1)
         for position, left in enumerate(ads_elements):
             for right in ads_elements[position:]:
-                mask = ((inner[rows] == left) & (inner[cols] == right)) | (
-                    (inner[rows] == right) & (inner[cols] == left)
+                mask = (
+                    (ads_numbers[rows] == left) & (ads_numbers[cols] == right)
+                ) | (
+                    (ads_numbers[rows] == right) & (ads_numbers[cols] == left)
                 )
                 blocks.append(_padded(values[mask], length, r_cut))
     return np.concatenate(blocks)
@@ -195,6 +250,8 @@ def classify_motifs_and_basins(
     reference_substrate: Any = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     include_hbonds: bool = True,
+    hbond_min_angle: float | None = None,
+    pair_overrides: Mapping[tuple[int, int], float] | None = None,
     tau_f: float = 0.08,
     tau_e: float = 0.01,
     r_cut: float = 6.0,
@@ -204,7 +261,7 @@ def classify_motifs_and_basins(
     """Classify relaxed structures into discrete motifs and geometric basins.
 
     Level 1 computes the local bipartite-cut BLISS motif key
-    (:func:`adsorption.dedup.local_bliss_key`) of each structure, which
+    (:func:`graphatoms.local_adsorption_keys`) of each structure, which
     partitions structures strictly by their chemical-bonding topology,
     hydrogen-bond pattern, and clean-substrate site symmetry without any
     rounding-grid boundary. Level 2 applies continuous local distance
@@ -222,6 +279,9 @@ def classify_motifs_and_basins(
             or ``"element"``).
         include_hbonds: Insert virtual hydrogen-bond vertices for
             non-covalent ``H...X`` contacts (``X in {N, O, F}``).
+        hbond_min_angle: Optional minimum ``D-H...A`` angle in degrees for
+            hydrogen bonds.
+        pair_overrides: Optional element-pair covalent cutoff overrides.
         tau_f: Intra-motif fingerprint tolerance in Angstrom.
         tau_e: Intra-motif energy tolerance in eV.
         r_cut: Clamping cutoff in Angstrom for :func:`fingerprint`.
@@ -237,7 +297,10 @@ def classify_motifs_and_basins(
         ValueError: If ``structures`` and ``energies`` have different lengths
             or tolerances are negative.
     """
-    from adsorption.dedup import local_bliss_key  # noqa: PLC0415
+    from graphatoms import local_adsorption_keys  # noqa: PLC0415
+
+    from adsorption._bliss import BondRule  # noqa: PLC0415
+    from adsorption.dedup import _cached_reference  # noqa: PLC0415
 
     energy = np.asarray(energies, dtype=float)
     if len(structures) != len(energy):
@@ -249,17 +312,23 @@ def classify_motifs_and_basins(
         empty = np.empty(0, dtype=int)
         return [], empty, empty
 
-    motif_keys = [
-        local_bliss_key(
-            atoms,
-            n_substrate=int(n_substrate),
-            reference_substrate=reference_substrate,
+    rule = BondRule.from_config(bonds)
+    ref = _cached_reference(
+        reference_substrate, rule, pair_overrides=pair_overrides
+    )
+    motif_keys = list(
+        local_adsorption_keys(
+            structures,
+            is_adsorbate=int(n_substrate),
+            reference=ref,
             substrate_color=substrate_color,
             include_hbonds=include_hbonds,
-            bonds=bonds,
+            hbond_min_angle=hbond_min_angle,
+            pair_overrides=pair_overrides,
+            method="bliss",
+            parse_bonds=rule.to_parse_bonds(),
         )
-        for atoms in structures
-    ]
+    )
     fps = np.vstack(
         [
             fingerprint(

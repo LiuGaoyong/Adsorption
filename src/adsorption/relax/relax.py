@@ -49,6 +49,7 @@ from adsorption._engines import (
     resolve_engine,
     start_ray,
 )
+from adsorption._json import to_jsonable
 from adsorption.relax.calculators import build_calculator, calculator_signature
 from adsorption.analysis.labels import LabelThresholds, label_structure
 from adsorption.analysis.recall import ENERGY_KEY
@@ -287,28 +288,30 @@ def lj_prerelax(
         adsorbate atom in Angstrom.
     """
     from adsorption.filters.lennardjones import (  # noqa: PLC0415
-        RigidSubstrateLJCalculator,
+        RigidSubstrateAdsorbateCalculator,
     )
     from adsorption.filters.rigid import FixRigidBody  # noqa: PLC0415
 
     n_substrate = int(n_substrate)
-    work = atoms.copy()
-    work.info = {}
-    constraints: list[Any] = [FixAtoms(indices=np.arange(n_substrate))]
-    if len(work) - n_substrate > 1:
-        body = np.arange(n_substrate, len(work))
-        constraints.append(FixRigidBody(body, work.positions[n_substrate:]))
-    work.constraints = constraints
-    work.calc = RigidSubstrateLJCalculator(_lj_rigid_evaluator(), n_substrate)
+    evaluator = _lj_rigid_evaluator()
+    block = evaluator.block_for(atoms, n_substrate)
+    ads = Atoms(
+        numbers=atoms.numbers[n_substrate:],
+        positions=atoms.positions[n_substrate:].copy(),
+    )
+    if len(ads) > 1:
+        body = np.arange(len(ads))
+        ads.constraints = [FixRigidBody(body, ads.positions)]
+    ads.calc = RigidSubstrateAdsorbateCalculator(evaluator, block)
     started = time.perf_counter()
-    optimizer = _optimizer_class(settings.lj_optimizer)(work, logfile=None)
+    optimizer = _optimizer_class(settings.lj_optimizer)(ads, logfile=None)
     optimizer.run(
         fmax=float(settings.lj_fmax), steps=int(settings.lj_max_steps)
     )
-    energy = float(work.get_potential_energy())
-    force = _max_force(work)
-    shift = work.positions[n_substrate:] - atoms.positions[n_substrate:]
-    atoms.positions = work.positions
+    energy = float(ads.get_potential_energy())
+    force = _max_force(ads)
+    shift = ads.positions - atoms.positions[n_substrate:]
+    atoms.positions[n_substrate:] = ads.positions
     return {
         "lj_energy": energy,
         "lj_steps": int(optimizer.nsteps),
@@ -403,19 +406,7 @@ def _n_substrate(atoms: Atoms, override: int | None) -> int:
 
 def _jsonable(value: Any) -> Any:
     """Convert NumPy, Path and non-finite values into strict JSON values."""
-    if isinstance(value, np.ndarray):
-        return _jsonable(value.tolist())
-    if isinstance(value, np.generic):
-        value = value.item()
-    if isinstance(value, Mapping):
-        return {str(key): _jsonable(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, float) and not np.isfinite(value):
-        return str(value)
-    return value
+    return to_jsonable(value)
 
 
 def _set_threads(threads: int) -> None:
@@ -637,7 +628,7 @@ def _iter_joblib(
         pre_dispatch=2 * max(1, int(workers)),
         batch_size=1,
     )(
-        delayed(_relax_indexed)(index, atoms, size, settings, threads)
+        delayed(_relax_indexed)(index, atoms, size, settings, 0)
         for index, (atoms, size) in enumerate(items)
     )
     buffer: dict[int, tuple[Atoms, dict[str, Any]]] = {}
@@ -725,7 +716,8 @@ def _iter_ray(
             remote = ray.remote(num_cpus=cpus, num_gpus=gpus)(_RelaxActor)
         else:
             remote = ray.remote(num_cpus=cpus)(_RelaxActor)
-        actors = [remote.remote(settings, cpus) for _ in range(count)]
+        settings_ref = ray.put(settings)
+        actors = [remote.remote(settings_ref, cpus) for _ in range(count)]
         pool = ActorPool(actors)
         window = _INFLIGHT_FACTOR * count
         if reference_jobs and reference_results is not None:
@@ -935,7 +927,7 @@ def _parallel_references_joblib(
         initargs=(int(threads),),
         batch_size=1,
     )(
-        delayed(_relax_reference_job)(kind, atoms, settings, threads)
+        delayed(_relax_reference_job)(kind, atoms, settings, 0)
         for _, kind, atoms in jobs
     )
     return {
@@ -1051,7 +1043,7 @@ def run_relax(
         )
         sub_atoms, conf_atoms = reference_plan
         if resolved == "serial":
-            _set_threads(0)
+            _set_threads(threads)
             references = _assemble_references(
                 {
                     key: _relax_reference_job("substrate", atoms, settings, 0)

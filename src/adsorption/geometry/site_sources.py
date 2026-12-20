@@ -72,13 +72,16 @@ class SiteSpec:
         sampling: Optional per-site sampling object. It must provide a
             ``bind(rigid, site)`` method; the generator uses it instead of the
             global sampling.
+        multiplicity: Symmetry orbit multiplicity of this representative site
+            (defaults to ``1`` when unreduced or unknown).
     """
 
     geometry: SiteGeometry
     sampling: SamplingLike | None = None
+    multiplicity: int = 1
 
     def __post_init__(self) -> None:
-        """Validate the geometry and the optional sampling object."""
+        """Validate the geometry, multiplicity, and optional sampling."""
         if not isinstance(self.geometry, SiteGeometry):
             raise TypeError(
                 f"geometry must be a SiteGeometry, got {type(self.geometry)}."
@@ -87,6 +90,10 @@ class SiteSpec:
             getattr(self.sampling, "bind", None)
         ):
             raise TypeError("sampling must provide a bind(rigid, site) method.")
+        if int(self.multiplicity) < 1:
+            raise ValueError(
+                f"multiplicity must be positive, got {self.multiplicity}."
+            )
 
 
 @dataclass(frozen=True)
@@ -370,16 +377,23 @@ def _unique_cores(
     system: System,
     max_ncore: int,
     reduce_method: Literal["wl", "bliss"] = "wl",
-) -> list[tuple[int, ...]]:
-    """Return the symmetry-unique site cores of a GraphAtoms system."""
-    masks = system.get_site_core(
+    active: np.ndarray | None = None,
+) -> tuple[list[tuple[int, ...]], list[int]]:
+    """Return symmetry-unique site cores and their orbit multiplicities."""
+    masks, counts, _ = system.get_site_core(
         max_ncore=int(max_ncore),
-        # reduce_method=reduce_method,
+        active=active,
+        reduce_method=reduce_method,
+        return_orbits=True,
     )
     matrix = np.atleast_2d(np.asarray(masks, dtype=bool))
-    return [
+    if matrix.size == 0:
+        return [], []
+    cores = [
         tuple(int(index) for index in np.flatnonzero(mask)) for mask in matrix
     ]
+    multiplicities = [int(c) for c in np.asarray(counts, dtype=int)]
+    return cores, multiplicities
 
 
 def _all_cores(system: System, max_ncore: int) -> list[tuple[int, ...]]:
@@ -435,9 +449,10 @@ class GraphAtomsSites(SiteSource):
     skin: float | None = None
     sampling: SamplingLike | None = None
     reduce_method: Literal["wl", "bliss"] = "wl"
+    active: tuple[bool, ...] | None = None
 
     def __post_init__(self) -> None:
-        """Validate the core size and symmetry reduction method."""
+        """Validate the core size, symmetry reduction, and active mask."""
         if not 1 <= int(self.max_ncore) <= 6:
             raise ValueError(
                 f"max_ncore must be in [1, 6], got {self.max_ncore}."
@@ -446,6 +461,12 @@ class GraphAtomsSites(SiteSource):
             raise ValueError(
                 "reduce_method must be 'wl' or 'bliss', got "
                 f"{self.reduce_method!r}."
+            )
+        if self.active is not None:
+            object.__setattr__(
+                self,
+                "active",
+                tuple(bool(flag) for flag in self.active),
             )
 
     def resolve(self, substrate: Atoms) -> ResolvedSites:
@@ -461,13 +482,28 @@ class GraphAtomsSites(SiteSource):
             ValueError: If the selection removes every site.
         """
         system = _graphatoms_system(substrate)
-        cores = (
-            _unique_cores(
-                system, int(self.max_ncore), reduce_method=self.reduce_method
-            )
-            if self.unique
-            else _all_cores(system, int(self.max_ncore))
+        active_arr = (
+            None
+            if self.active is None
+            else np.asarray(self.active, dtype=bool)
         )
+        if self.unique:
+            cores, mults = _unique_cores(
+                system,
+                int(self.max_ncore),
+                reduce_method=self.reduce_method,
+                active=active_arr,
+            )
+            mult_by_core = dict(zip(cores, mults, strict=True))
+        else:
+            cores = _all_cores(system, int(self.max_ncore))
+            if active_arr is not None:
+                cores = [
+                    core
+                    for core in cores
+                    if all(active_arr[idx] for idx in core)
+                ]
+            mult_by_core = {}
         cores = self.selection.apply(cores)
         if len(cores) == 0:
             raise ValueError("SiteSelection removed every GraphAtoms site.")
@@ -482,6 +518,7 @@ class GraphAtomsSites(SiteSource):
                     skin=self.skin,
                 ),
                 sampling=self.sampling,
+                multiplicity=mult_by_core.get(core, 1),
             )
             for core in cores
         )

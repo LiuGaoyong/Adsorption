@@ -46,22 +46,9 @@ def to_ase(mol: RDMol, conformer_id: int = -1) -> Atoms:
     Returns:
         Atoms: The structure, in the RDKit atom order.
     """
-    if conformer_id < 0:
-        from graphatoms.utils import rdutils  # noqa: PLC0415
+    from graphatoms.utils import rdutils  # noqa: PLC0415
 
-        return rdutils.rdmol2ase(mol)
-    else:
-        conformer = mol.GetConformer(int(conformer_id))
-        symbols = [atom.GetSymbol() for atom in mol.GetAtoms()]
-        positions = [
-            (
-                conformer.GetAtomPosition(index).x,
-                conformer.GetAtomPosition(index).y,
-                conformer.GetAtomPosition(index).z,
-            )
-            for index in range(mol.GetNumAtoms())
-        ]
-        return Atoms(symbols=symbols, positions=positions)
+    return rdutils.rdmol2ase(mol, conformer_id=int(conformer_id))
 
 
 def xyz_block(atoms: Atoms) -> str:

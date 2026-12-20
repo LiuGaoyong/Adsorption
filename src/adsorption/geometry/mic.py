@@ -275,6 +275,7 @@ class PeriodicImageTree:
         adsorbate: np.ndarray,
         *,
         return_vectors: bool = False,
+        wrapped: bool = False,
     ) -> (
         tuple[np.ndarray, np.ndarray, np.ndarray]
         | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -284,12 +285,18 @@ class PeriodicImageTree:
         Args:
             adsorbate: Wrapped or unwrapped adsorbate points, shape ``(m, 3)``.
             return_vectors: Also return ``points[ads] - image`` vectors.
+            wrapped: Set ``True`` when ``adsorbate`` was already wrapped with
+                :meth:`wrap`, avoiding a second periodic wrap.
 
         Returns:
             tuple: Owner block index, adsorbate index, distance and optionally
             the adsorbate-minus-image displacement vectors.
         """
-        points = self.wrap(adsorbate)
+        points = (
+            np.asarray(adsorbate, dtype=float)
+            if wrapped
+            else self.wrap(adsorbate)
+        )
         found = self.tree.query_ball_point(points, self.cutoff)
         counts = np.fromiter(
             (len(neighbors) for neighbors in found), dtype=int, count=len(found)

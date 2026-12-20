@@ -483,3 +483,93 @@ def test_interval_batch_strips_transient_fingerprint(tmp_path: Path) -> None:
     )
     written = json.loads(stream.getvalue())
     assert BASIN_FINGERPRINT_META_KEY not in written["meta"]
+
+
+def test_cold_import_does_not_load_heavy_packages() -> None:
+    """Importing worker entry points must not eagerly load heavy packages."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, adsorption, adsorption.runner.engines, "
+        "adsorption.relax.relax, graphatoms; "
+        "heavy = [m for m in ('pymatgen', 'rdkit', 'torch', 'matplotlib') "
+        "if m in sys.modules]; "
+        "assert not heavy, f'unexpected eager imports: {heavy}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_loky_consecutive_runs_isolate_generators_and_stream_xyz(
+    tmp_path: Path,
+) -> None:
+    """Consecutive loky runs reuse workers without generator crosstalk."""
+    from ase.build import fcc111, molecule
+    from ase.db import connect
+    from ase.io import read as ase_read
+    from ase.io import write as ase_write
+
+    slab = fcc111("Cu", (2, 2, 2), vacuum=8.0, orthogonal=True)
+    slab.info.clear()
+    sub_p = tmp_path / "sub.xyz"
+    co_p = tmp_path / "co.xyz"
+    h2o_p = tmp_path / "h2o.xyz"
+    ase_write(str(sub_p), slab)
+    ase_write(str(co_p), molecule("CO"))
+    ase_write(str(h2o_p), molecule("H2O"))
+
+    base = {
+        "substrate": {"_target_": "ase.io.read", "filename": str(sub_p)},
+        "sites": {"cores": [[4]]},
+        "protocol": {
+            "n_oa": 6,
+            "n_rot": 2,
+            "n_d": 1,
+            "d_min": 2.0,
+            "d_max": 2.0,
+        },
+        "filters": [
+            {"_target_": "adsorption.filters.GeometryFilter", "scale": 0.5}
+        ],
+        "storage": {
+            "records": "accepted",
+            "structures": "adsorbate",
+            "xyz": True,
+        },
+        "parallel": {
+            "engine": "joblib",
+            "backend": "loky",
+            "n_jobs": 2,
+            "chunk_factor": 2,
+        },
+    }
+    s1 = run_config(
+        {
+            **base,
+            "adsorbate": {"_target_": "ase.io.read", "filename": str(co_p)},
+            "outputs": str(tmp_path / "run_co"),
+        }
+    )
+    s2 = run_config(
+        {
+            **base,
+            "adsorbate": {"_target_": "ase.io.read", "filename": str(h2o_p)},
+            "outputs": str(tmp_path / "run_h2o"),
+        }
+    )
+    with connect(str(s1.accepted_path), use_lock_file=False) as db1:
+        f1 = {row.formula for row in db1.select()}
+    with connect(str(s2.accepted_path), use_lock_file=False) as db2:
+        f2 = {row.formula for row in db2.select()}
+    assert f1 == {"CO"}
+    assert f2 == {"H2O"}
+    xyz_frames = ase_read(str(tmp_path / "run_h2o" / "accepted.xyz"), index=":")
+    assert len(xyz_frames) == s2.accepted
+    indices = [int(frame.info["index"]) for frame in xyz_frames]
+    assert indices == sorted(indices)

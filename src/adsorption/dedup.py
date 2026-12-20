@@ -51,26 +51,29 @@ _REF_CACHE: dict[tuple[Any, ...], Any] = {}
 _REF_CACHE_LIMIT = 16
 
 
-def _parse_bonds_dict(rule: BondRule) -> dict[str, Any] | None:
-    """Convert a :class:`BondRule` to graphatoms' ``parse_bonds`` mapping."""
-    if rule.is_default:
+def _normalize_pair_overrides(
+    pair_overrides: Mapping[tuple[int, int], float] | None,
+) -> tuple[tuple[tuple[int, int], float], ...] | None:
+    """Return a hashable canonical tuple for optional pair overrides."""
+    if not pair_overrides:
         return None
-    if rule.method == "raw":
-        return {
-            "method": "raw",
-            "cfg": {
-                "plus_factor": rule.plus_factor,
-                "multiply_factor": rule.multiply_factor,
-            },
-        }
-    return {"method": "pymatgen", "cfg": rule.strategy}
+    return tuple(
+        sorted(
+            ((min(int(a), int(b)), max(int(a), int(b))), float(cut))
+            for (a, b), cut in pair_overrides.items()
+        )
+    )
 
 
-def _cached_reference(substrate: Any, rule: BondRule) -> Any:
+def _cached_reference(
+    substrate: Any,
+    rule: BondRule,
+    pair_overrides: Mapping[tuple[int, int], float] | None = None,
+) -> Any:
     """Return a cached :class:`graphatoms.SubstrateReference` for a slab."""
     if substrate is None:
         return None
-    from graphatoms.system.local_key import SubstrateReference  # noqa: PLC0415
+    from graphatoms import SubstrateReference  # noqa: PLC0415
 
     if isinstance(substrate, SubstrateReference):
         return substrate
@@ -79,6 +82,7 @@ def _cached_reference(substrate: Any, rule: BondRule) -> Any:
             "reference_substrate must be an ASE Atoms or SubstrateReference, "
             f"got {type(substrate)}."
         )
+    ov_key = _normalize_pair_overrides(pair_overrides)
     key = (
         np.ascontiguousarray(substrate.positions, dtype=float).tobytes(),
         np.asarray(substrate.numbers, dtype=np.int64).tobytes(),
@@ -88,13 +92,16 @@ def _cached_reference(substrate: Any, rule: BondRule) -> Any:
         rule.plus_factor,
         rule.multiply_factor,
         id(rule.strategy),
+        ov_key,
     )
     ref = _REF_CACHE.get(key)
     if ref is None:
         if len(_REF_CACHE) >= _REF_CACHE_LIMIT:
             _REF_CACHE.clear()
         ref = SubstrateReference.from_substrate(
-            substrate, parse_bonds=_parse_bonds_dict(rule)
+            substrate,
+            parse_bonds=rule.to_parse_bonds(),
+            pair_overrides=pair_overrides,
         )
         _REF_CACHE[key] = ref
     return ref
@@ -107,6 +114,8 @@ def local_bliss_key(
     reference_substrate: Any = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     include_hbonds: bool = True,
+    hbond_min_angle: float | None = None,
+    pair_overrides: Mapping[tuple[int, int], float] | None = None,
     bonds: BondRule | Mapping[str, Any] | None = None,
 ) -> str:
     """Return the local bipartite-cut BLISS motif key of an adsorbate complex.
@@ -131,20 +140,23 @@ def local_bliss_key(
         include_hbonds: Insert virtual hydrogen-bond vertices for
             non-covalent ``H...X`` contacts (``X in {N, O, F}``) in
             ``[1.25, 2.20]`` Angstrom.
+        hbond_min_angle: Optional minimum ``D-H...A`` angle in degrees for
+            hydrogen bonds.
+        pair_overrides: Optional element-pair covalent cutoff overrides.
         bonds: Bond perception rule, as graphatoms' ``parse_bonds``.
 
     Returns:
-        str: The 32-character MD5 canonical motif key.
+        str: The 32-character canonical motif key.
 
     Raises:
         ValueError: If ``n_substrate`` cannot be determined or is out of range.
     """
-    from graphatoms.system.local_key import (  # noqa: PLC0415
-        local_adsorption_key,
-    )
+    from graphatoms import local_adsorption_key  # noqa: PLC0415
 
     rule = BondRule.from_config(bonds)
-    ref = _cached_reference(reference_substrate, rule)
+    ref = _cached_reference(
+        reference_substrate, rule, pair_overrides=pair_overrides
+    )
     resolved_n = n_substrate
     if resolved_n is None:
         info_n = atoms.info.get("n_substrate")
@@ -163,8 +175,10 @@ def local_bliss_key(
         reference=ref,
         substrate_color=substrate_color,
         include_hbonds=include_hbonds,
+        hbond_min_angle=hbond_min_angle,
+        pair_overrides=pair_overrides,
         method="bliss",
-        parse_bonds=_parse_bonds_dict(rule),
+        parse_bonds=rule.to_parse_bonds(),
     )
 
 
@@ -367,6 +381,8 @@ class BasinDeduplicator:
         reference_substrate: Any = None,
         substrate_color: Literal["wl", "cn", "element"] = "wl",
         include_hbonds: bool = True,
+        hbond_min_angle: float | None = None,
+        pair_overrides: Mapping[tuple[int, int], float] | None = None,
         tau_f: float | None = 0.08,
     ) -> None:
         """Store the key parameters and an empty basin table.
@@ -392,6 +408,10 @@ class BasinDeduplicator:
                 ``method="local_bliss"`` (``"wl"``, ``"cn"``, or ``"element"``).
             include_hbonds: Whether ``method="local_bliss"`` inserts virtual
                 hydrogen-bond vertices.
+            hbond_min_angle: Optional minimum ``D-H...A`` angle in degrees for
+                hydrogen bonds when ``method="local_bliss"``.
+            pair_overrides: Optional element-pair covalent cutoff overrides
+                for ``method="local_bliss"``.
             tau_f: Intra-motif continuous local distance-fingerprint tolerance
                 in Angstrom for ``method="local_bliss"``; pass ``None`` to
                 deduplicate by ``(motif_key, energy)`` alone.
@@ -429,7 +449,25 @@ class BasinDeduplicator:
         self.cutoff = float(cutoff)
         self.resolution = float(resolution)
         self.e_tol = float(e_tol)
-        self.reference_substrate = reference_substrate
+        self.hbond_min_angle = (
+            None if hbond_min_angle is None else float(hbond_min_angle)
+        )
+        self.pair_overrides = (
+            None
+            if pair_overrides is None
+            else {
+                (min(int(a), int(b)), max(int(a), int(b))): float(cut)
+                for (a, b), cut in pair_overrides.items()
+            }
+        )
+        if method == "local_bliss" and reference_substrate is not None:
+            self.reference_substrate = _cached_reference(
+                reference_substrate,
+                self.bonds,
+                pair_overrides=self.pair_overrides,
+            )
+        else:
+            self.reference_substrate = reference_substrate
         self.substrate_color: Literal["wl", "cn", "element"] = substrate_color
         self.include_hbonds = bool(include_hbonds)
         self.tau_f = None if tau_f is None else float(tau_f)
@@ -492,6 +530,8 @@ class BasinDeduplicator:
                 reference_substrate=self.reference_substrate,
                 substrate_color=self.substrate_color,
                 include_hbonds=self.include_hbonds,
+                hbond_min_angle=self.hbond_min_angle,
+                pair_overrides=self.pair_overrides,
                 bonds=self.bonds,
             )
         if self.method == "bliss":
@@ -642,6 +682,13 @@ class BasinDeduplicator:
             extra["substrate_color"] = self.substrate_color
             extra["include_hbonds"] = self.include_hbonds
             extra["tau_f"] = self.tau_f
+            if self.hbond_min_angle is not None:
+                extra["hbond_min_angle"] = self.hbond_min_angle
+            if self.pair_overrides:
+                extra["pair_overrides"] = {
+                    f"{a},{b}": cut
+                    for (a, b), cut in self.pair_overrides.items()
+                }
         return {
             "kind": "basin_deduplicator",
             "cutoff": self.cutoff,

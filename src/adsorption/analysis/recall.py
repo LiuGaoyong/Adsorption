@@ -43,6 +43,7 @@ import numpy as np
 from ase import Atoms
 from ase.io import read
 
+from adsorption._json import to_jsonable
 from adsorption.analysis.basins import cluster_minima, fingerprint
 from adsorption.analysis.criteria import matches_reference
 
@@ -358,13 +359,7 @@ def analyse_runs(
 
 def _clean(value: Any) -> Any:
     """Replace non-finite floats so the report is strict JSON."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, Mapping):
-        return {str(key): _clean(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_clean(item) for item in value]
-    return value
+    return to_jsonable(value, non_finite="none")
 
 
 def write_report(report: Mapping[str, Any], out: str | Path) -> Path:

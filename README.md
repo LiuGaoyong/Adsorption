@@ -37,8 +37,9 @@ Or with pixi:
 pixi install
 ```
 
-Requires Python 3.12–3.13, ASE, NumPy, SciPy, RDKit, Hydra, and
-[adsorption](https://github.com/LiuGaoyong/adsorption).
+Requires Python 3.12–3.13, ASE, NumPy, SciPy, RDKit, Hydra,
+[ArrayFF](https://github.com/LiuGaoyong/ArrayFF) (`>=0.2`), and
+[GraphAtoms](https://github.com/LiuGaoyong/GraphAtoms) (`>=4.1.0`).
 
 ## Quick start
 
@@ -163,7 +164,7 @@ AdsorptionConfigurationGeneratorABC     AdsorptionConfigurationFilterABC
     ├── sites: AutoSites                ├── LennardJonesScreenFilter    single-point LJ ceiling
     │           ExplicitSites           ├── LennardJonesEnergyFilter    relaxed LJ ceiling
     │           TopLayerSites           └── EnergyFilter / OptimizedEnergyFilter
-    │           adsorptionSites                                         bases of the LJ tiers
+    │           GraphAtomsSites                                         bases of the LJ tiers
     └── adsorbates: SingleAdsorbate
                     ExplicitEnsemble
                     ETKDGEnsemble       TrialDeduplicator  (stages, not filters:
@@ -191,6 +192,98 @@ structure (and `relaxed_energy`) in `accepted.db`, and a later tier can start
 from it with `start_from: previous`. The isolated-adsorbate reference of
 `e_cut: null` is the rigid conformer when the intramolecular bonds are fixed
 and the gas-phase relaxed conformer otherwise (`adsorbate_reference`).
+
+## Performance, memory and parallel efficiency
+
+All figures below were measured on an Apple M2 laptop (8 physical cores: 4
+Performance + 4 Efficiency, Python 3.12.12, `adsorption 0.3.3`,
+`graphatoms 4.1.0`, `arrayff 0.2.0`, `threads_per_worker=1`). Stage timings and
+exact decision fingerprints can be reproduced on your hardware with:
+
+```bash
+uv run python benchmarks/bench_pipeline.py
+```
+
+### Cold-start latency and memory footprint
+
+Heavy optional and downstream stacks (`torch`, `pymatgen`, `rdkit`, `ray`,
+`matplotlib`) are imported lazily only when a workflow needs them, keeping
+per-worker baseline RSS small on high-core-count nodes (for example, 64–128
+workers on a single HPC node):
+
+| Module import (fresh subprocess, median of 3) | Wall time | Process RSS | Heavy libs loaded |
+|---|---:|---:|---|
+| `import adsorption` | 5.3 ms | 14.8 MB | none |
+| `import graphatoms` | 6.3 ms | 14.9 MB | none |
+| `import graphatoms.system.local_key` | 45 ms | 28.9 MB | none |
+| `import adsorption.relax.relax` | 365 ms | 79.2 MB | none (`torch` deferred) |
+| `import adsorption.runner.engines` | 438 ms | 93.4 MB | none |
+
+Key runtime memory properties:
+
+- **Symmetry-reduced site detection:** `GraphAtomsSites` on a 180-atom
+  `Cu(111) 6×6×5` slab finishes in **12.2 ms** with **1.61 MB** peak heap
+  allocation (`3` symmetry-unique sites).
+- **Compact worker broadcast:** `graphatoms.SubstrateReference` for a 64-atom
+  `Cu(111) 4×4×4` slab pickles to **7.6 KB**, and the runner pickles the
+  generator once per campaign rather than per chunk.
+- **Bounded streaming I/O:** `accepted.db` stores adsorbate-only structures by
+  default (`storage.structures: adsorbate`), global deduplication streams chunks
+  through a bounded reorder buffer, and `accepted.xyz` is written row-by-row in
+  `O(1)` memory using a single substrate template.
+
+### Single-core hot-path throughput
+
+Measured on a 64-atom `Cu(111) 4×4×4` slab with CO and ethanol (`EtOH`),
+warmed caches, single thread:
+
+| Stage / kernel | System | Latency | Throughput | Peak heap |
+|---|---|---:|---:|---:|
+| Candidate generation (`generate`) | `Cu(111) + CO` | 0.0080 ms/trial | ~125 000 / s | — |
+| `GeometryFilter` (`PeriodicImageTree`) | `Cu(111) + CO` | 0.033 ms/trial | ~30 800 / s | — |
+| `canonical_key` (cached substrate rows) | `Cu(111) + CO` | 0.26 ms/trial | ~3 840 / s | — |
+| `LennardJonesScreenFilter` (rigid slab) | `Cu(111) + CO` / `EtOH` | 0.31 / 0.58 ms/trial | ~3 200 / 1 720 / s | — |
+| `lj_prerelax` / `LennardJonesEnergyFilter` | `Cu(111) + CO` (fixed slab, BFGS) | ~30 ms/trial | ~33 / s | 0.15 MB |
+| `basins.fingerprint` (cached tree) | `Cu(111) + CO` | 0.23 ms/frame | ~4 400 / s | 0.03 MB |
+| `bliss_key` (`graphatoms>=4.1.0` rigid) | `Cu(111) + CO` | 0.55 ms/frame | ~1 830 / s | 1.10 MB |
+| `local_bliss_key` (`graphatoms>=4.1.0`) | `Cu(111) + CO` | 1.26 ms/frame | ~795 / s | 1.07 MB |
+
+### Parallel efficiency (`joblib` vs `ray`)
+
+Measured on Apple M2 (4 Performance + 4 Efficiency cores; `threads_per_worker=1`,
+with full `accepted.db` + `accepted.xyz` / `relaxed.xyz` output):
+
+| Workload | Serial (`1`) | `joblib` (`4`) | `joblib` (`8`) | `ray` warm (`4`) | `ray` warm (`8`) |
+|---|---:|---:|---:|---:|---:|
+| `adsorption-run`: Geo + Dedup + LJ Screen (`147 456` trials, `2 951` accepted) | 9.24 s (1.00×) | **3.95 s (2.34×)** | 4.86 s (1.90×) | 4.17 s (2.22×) | 4.15 s (2.23×) |
+| `adsorption-run`: Geo + LJ Optimize (`18 432` trials, `408` accepted) | 13.85 s (1.00×) | 5.16 s (2.68×) | 4.79 s (2.89×) | 4.91 s (2.82×) | **4.72 s (2.93×)** |
+| `adsorption-relax`: EMT (`160` frames, `fix_substrate=True`) | 38.91 s (1.00×) | 13.22 s (2.94×) | **10.97 s (3.55×)** | 12.96 s (3.00×) | 12.28 s (3.17×) |
+
+Practical engine and tuning guidelines:
+
+- **Sub-2 s campaigns (`n_jobs: 1`):** when a serial run finishes in under ~2 s
+  (for example `< 15 000` geometry-only trials), stay in-process; worker-pool
+  startup (`~0.7–1.2 s` for `joblib`, `~4–8 s` for a cold local Ray instance)
+  exceeds the compute time.
+- **Single-node CPU runs (`parallel.engine=joblib`):** lowest startup overhead,
+  reuses one persistent `loky` pool across consecutive `run_config` calls, and
+  streams unordered chunks into a bounded reorder buffer. Set
+  `threads_per_worker=1` for NumPy, Lennard-Jones and EMT workloads to avoid
+  OpenBLAS/OpenMP oversubscription.
+- **Batch, multi-node and GPU runs (`parallel.engine=ray`):** amortise cluster
+  startup across many cases (`BATCH_DRIVER=1` in `examples/run_cases.py` shares
+  one local Ray instance) or connect to a running Slurm Ray cluster
+  (`ray_address=auto`, `--cpus-per-actor`, `--gpus-per-actor`). Local Ray
+  instances inherit the driver environment directly (no per-actor `runtime_env`
+  rebuilds, and Ray's `uv run` hook is disabled automatically).
+- **Asymmetric vs homogeneous CPUs:** on big.LITTLE chips such as Apple M2
+  (4P + 4E), 4 workers saturate the performance cores (~2.7–3.0× on
+  compute-bound tasks) and efficiency cores add extra throughput on heavier
+  relaxations (~2.9–3.6× at 8 workers); fast screening pipelines with heavy
+  driver-side SQLite/dedup I/O peak at the performance-core count. On
+  homogeneous HPC nodes, use `n_jobs` up to the physical core count for
+  screening and tune `--cpus-per-actor` (typically 2–4 for CPU MLIPs, or
+  `--gpus-per-actor` on GPU nodes) for `adsorption-relax`.
 
 ## Package layout
 
