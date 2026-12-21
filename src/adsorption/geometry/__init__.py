@@ -69,6 +69,18 @@ from adsorption.geometry.rotation_sets import (
 )
 from adsorption.geometry.shell import first_neighbor_shell, mean_mic
 from adsorption.geometry.superfibonacci import SuperFibonacciSO3
+from adsorption.geometry.poses import (
+    SiteFrame,
+    compute_site_frame,
+    generate_adsorption_poses,
+)
+from adsorption.geometry.external_sites import (
+    AcatSites,
+    AdsorptionSite,
+    PymatgenSites,
+    find_sites_acat,
+    find_sites_pymatgen,
+)
 from adsorption.geometry.site import SiteGeometry, build_site
 from adsorption.geometry.site_sources import (
     AutoSites,
@@ -82,6 +94,8 @@ from adsorption.geometry.site_sources import (
 )
 
 __all__ = [
+    "AcatSites",
+    "AdsorptionSite",
     "Anchor",
     "AutoSites",
     "DEFAULT_ADAPTIVE_D_FLOOR",
@@ -96,6 +110,7 @@ __all__ = [
     "GraphAtomsSites",
     "LatLonGrid",
     "MAX_CORE_SIZE",
+    "PymatgenSites",
     "ResolvedAnchor",
     "ResolvedSites",
     "RotationSet",
@@ -105,6 +120,7 @@ __all__ = [
     "SKIN_SINGLE",
     "SeededRandomGrid",
     "ShortestArcSet",
+    "SiteFrame",
     "SiteGeometry",
     "SiteSelection",
     "SiteSource",
@@ -118,12 +134,16 @@ __all__ = [
     "apply_quaternion",
     "axis_angle_quaternion",
     "build_site",
+    "compute_site_frame",
     "contact_distance",
     "default_scale",
     "default_skin",
     "displacements_mic",
     "distance_array",
+    "find_sites_acat",
+    "find_sites_pymatgen",
     "first_neighbor_shell",
+    "generate_adsorption_poses",
     "is_periodic",
     "mean_mic",
     "pair_floor",

@@ -3,7 +3,22 @@
 All notable releases of `adsorption` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/adsorption/#history).
 
-## [0.3.3] - Unreleased
+## [Unreleased]
+
+### Added
+
+- Consolidated external adsorption site sources (`PymatgenSites`, `AcatSites`, `AdsorptionSite`, `find_sites_pymatgen`, `find_sites_acat`) and zero-copy local pose primitives (`SiteFrame`, `compute_site_frame`, `generate_adsorption_poses`) into `adsorption.geometry` / `adsorption.generate`, plus optional `acat` and `pymatgen` extras.
+- Added covalent-radius fallback in `GeometryFilter` for elements absent from OpenKIM LJ tables.
+
+### Changed
+
+- Delegated engine selection, thread budgets, Ray startup, and streaming `ReorderBuffer` to `arrayff.parallel`.
+- Delegated `PeriodicImageTree`, `displacements_mic`, and `lattice_shifts` in `adsorption.geometry.mic` to `arrayff.neighbors` (`MICKDTree` boundary-skin pruning, zero fingerprint drift).
+- Delegated `adsorption.filters.relaxation.call_optimization` to `arrayff.optimize.call_optimization`.
+
+## [0.3.3] - 2026-12-20
+
+- **PyPI**: <https://pypi.org/project/adsorption/0.3.3/>
 
 ### Added
 
@@ -108,7 +123,7 @@ All notable releases of `adsorption` are linked to their corresponding
 | [0.0.2] | 2025-09-07 |
 | [0.0.1] | 2025-07-30 |
 
-[0.3.3]: https://github.com/LiuGaoyong/Adsorption/compare/v0.3.2...HEAD
+[0.3.3]: https://pypi.org/project/adsorption/0.3.3/
 [0.3.2]: https://pypi.org/project/adsorption/0.3.2/
 [0.3.1]: https://pypi.org/project/adsorption/0.3.1/
 [0.3.0]: https://pypi.org/project/adsorption/0.3.0/

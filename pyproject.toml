@@ -41,6 +41,8 @@ dependencies = [
 nequip = ["nequip>=0.17.0"]
 docs = ["python-docx>=1.1"]
 ray = ["ray>=2.50"]
+acat = ["acat>=2.0"]
+pymatgen = ["pymatgen>=2023.6"]
 
 [project.scripts]
 adsorption-run = "adsorption.runner:run"

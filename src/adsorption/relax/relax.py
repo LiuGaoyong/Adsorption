@@ -615,6 +615,7 @@ def _iter_joblib(
     workers busy behind a long tail; results are reordered here so output
     stays in frame order and calculator caching persists in each worker.
     """
+    from arrayff.parallel.streaming import ReorderBuffer  # noqa: PLC0415
     from joblib import Parallel, delayed  # noqa: PLC0415
 
     count = len(items)
@@ -631,15 +632,11 @@ def _iter_joblib(
         delayed(_relax_indexed)(index, atoms, size, settings, 0)
         for index, (atoms, size) in enumerate(items)
     )
-    buffer: dict[int, tuple[Atoms, dict[str, Any]]] = {}
-    next_index = 0
+    reorder: ReorderBuffer[tuple[Atoms, dict[str, Any]]] = ReorderBuffer()
     for index, relaxed, record in iterator:
-        buffer[int(index)] = (relaxed, record)
-        while next_index in buffer:
-            yield buffer.pop(next_index)
-            next_index += 1
-    for index in sorted(buffer):
-        yield buffer.pop(index)
+        reorder.push(int(index), (relaxed, record))
+        yield from reorder.drain_ready()
+    yield from reorder.drain_remaining()
 
 
 def _iter_ray(
@@ -746,17 +743,18 @@ def _iter_ray(
                 ref_pending -= 1
                 ref_received += 1
                 reference_results[key] = float(energy)
+        from arrayff.parallel.streaming import ReorderBuffer  # noqa: PLC0415
+
         buffer_limit = max(512, _REORDER_FACTOR * count)
         queue = iter(enumerate(items))
-        buffer: dict[int, tuple[Atoms, dict[str, Any]]] = {}
+        reorder: ReorderBuffer[tuple[Atoms, dict[str, Any]]] = ReorderBuffer()
         pending = 0
-        next_index = 0
         exhausted = False
         while True:
             while (
                 not exhausted
                 and pending < window
-                and len(buffer) < buffer_limit
+                and len(reorder) < buffer_limit
             ):
                 try:
                     index, (atoms, size) = next(queue)
@@ -772,12 +770,9 @@ def _iter_ray(
                 break
             index, relaxed, record = pool.get_next_unordered()
             pending -= 1
-            buffer[index] = (relaxed, record)
-            while next_index in buffer:
-                yield buffer.pop(next_index)
-                next_index += 1
-        for index in sorted(buffer):
-            yield buffer.pop(index)
+            reorder.push(int(index), (relaxed, record))
+            yield from reorder.drain_ready()
+        yield from reorder.drain_remaining()
     finally:
         for actor in actors:
             ray.kill(actor)

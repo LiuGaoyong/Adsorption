@@ -8633,6 +8633,8 @@ packages:
   - nequip>=0.17.0 ; extra == 'nequip'
   - python-docx>=1.1 ; extra == 'docs'
   - ray>=2.50 ; extra == 'ray'
+  - acat>=2.0 ; extra == 'acat'
+  - pymatgen>=2023.6 ; extra == 'pymatgen'
   requires_python: '>=3.12,<3.14'
 - pypi: https://files.pythonhosted.org/packages/0b/77/72079f7cdbce15378a5a615cb2ea6b9b6e94a6e5ad5ca6a1d9cc74693746/lxml-6.2.1-cp312-cp312-macosx_10_13_universal2.whl
   name: lxml

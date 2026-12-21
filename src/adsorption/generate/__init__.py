@@ -12,6 +12,11 @@ from adsorption.generate.orientation import (
     build_orientation,
     detect_shape,
 )
+from adsorption.geometry.poses import (
+    SiteFrame,
+    compute_site_frame,
+    generate_adsorption_poses,
+)
 from adsorption.generate.random import RandomConfigurationGenerator
 from adsorption.generate.sampling import (
     DEFAULT_D_CONTACT_SCALE,
@@ -41,7 +46,10 @@ __all__ = [
     "DEFAULT_N_ROT",
     "RandomConfigurationGenerator",
     "Sampling",
+    "SiteFrame",
     "OrientationShape",
     "build_orientation",
+    "compute_site_frame",
     "detect_shape",
+    "generate_adsorption_poses",
 ]

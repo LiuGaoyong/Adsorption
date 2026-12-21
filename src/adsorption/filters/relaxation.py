@@ -44,9 +44,14 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
+from arrayff.optimize import (
+    OptimizationResult as _OptimizationResult,
+)
+from arrayff.optimize import (
+    call_optimization as _arrayff_call_optimization,
+)
 from ase import Atoms
 from ase.calculators.calculator import Calculator
-from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms
 
 from adsorption.base import AdsorptionConfigurationFilterABC, Trial, Verdict
@@ -61,30 +66,6 @@ __all__ = [
     "call_optimization",
 ]
 
-_ERROR_INFINITE_POSITION = "Optimization failed because of infinite position."
-
-
-@dataclass(frozen=True)
-class _OptimizationResult:
-    """Minimal optimizer result carrying only the final structure and flag."""
-
-    latest: Atoms
-    converged: bool
-
-
-def _optimizer_class(name: str) -> type[Any]:
-    """Return an optimizer class of :mod:`ase.optimize` by name."""
-    import ase.optimize  # noqa: PLC0415
-    from ase.optimize.optimize import Optimizer  # noqa: PLC0415
-
-    candidate = getattr(ase.optimize, str(name), None)
-    if not (
-        isinstance(candidate, type) and issubclass(candidate, Optimizer)
-    ):
-        raise KeyError(f"Method {name} not found in `ase.optimize`.")
-    return candidate
-
-
 def call_optimization(
     atoms: Atoms,
     calc: Calculator | None = None,
@@ -93,12 +74,7 @@ def call_optimization(
     max_steps: int = 100,
     fmax: float = 0.01,
 ) -> _OptimizationResult:
-    """Optimise ``atoms`` silently and keep only the final structure.
-
-    Mirrors :func:`arrayff.optimize.call_optimization`'s convergence loop
-    and infinite-position guard while suppressing per-step log output
-    (``logfile=None``) and avoiding per-step ``Atoms.copy()`` snapshots.
-    Only the final coordinates and cached calculator results are copied.
+    """Optimise ``atoms`` silently via ``arrayff.optimize.call_optimization``.
 
     Args:
         atoms: The structure to optimise (modified in place).
@@ -108,25 +84,24 @@ def call_optimization(
         fmax: Force convergence criterion in eV/Angstrom.
 
     Returns:
-        _OptimizationResult: The final structure with cached results and
-        whether the optimizer converged within ``max_steps``.
+        OptimizationResult: Final structure (``.latest``) and convergence flag.
     """
-    if calc is not None:
-        atoms.calc = calc
-    assert atoms.calc is not None, "Please set calculator."
-    atoms.calc.reset()
-    def _check_finite() -> None:
-        if not np.all(np.isfinite(atoms.positions)):
-            raise RuntimeError(_ERROR_INFINITE_POSITION)
-
-    optimizer = _optimizer_class(method)(atoms, logfile=None)
-    optimizer.attach(_check_finite)
-    converged = bool(optimizer.run(fmax=float(fmax), steps=int(max_steps)))
-    _check_finite()
-    latest = atoms.copy()
-    if isinstance(atoms.calc, Calculator):
-        latest.calc = SinglePointCalculator(latest, **atoms.calc.results)
-    return _OptimizationResult(latest=latest, converged=bool(converged))
+    if calc is None:
+        assert atoms.calc is not None, "Please set calculator."
+    try:
+        return _arrayff_call_optimization(
+            atoms,
+            calc,
+            method=method,
+            max_steps=int(max_steps),
+            fmax=float(fmax),
+            logfile=None,
+            record_trajectory=False,
+        )
+    except ValueError as exc:
+        if "not found in `ase.optimize`" in str(exc):
+            raise KeyError(str(exc)) from exc
+        raise
 
 type AdsorbateReference = Literal["conformer", "relaxed", "shared"]
 

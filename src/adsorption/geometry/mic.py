@@ -1,17 +1,21 @@
-"""Minimum-image helpers shared by the geometric construction.
+"""Minimum-image helpers delegating to :mod:`arrayff.neighbors`.
 
-The functions here are the only place where periodic boundary conditions enter
-the geometry. A structure is treated as periodic only when its cell is
-non-singular and at least one axis is periodic; the periodic axes are then
-handed to :func:`ase.geometry.find_mic`.
+Provides a thin compatibility layer over the unified mixed-PBC spatial tree
+and cached minimum-image displacement routines in :mod:`arrayff.neighbors`,
+preserving Adsorption's exact ``PeriodicImageTree.query_raw`` return ordering
+(``owner, ads, distance[, adsorbate - image]``) and Cartesian ``lattice_shifts``
+semantics.
 """
 
 from __future__ import annotations
 
-import itertools
-
 import numpy as np
-from ase.geometry import complete_cell, minkowski_reduce, wrap_positions
+from arrayff.neighbors import (
+    MICKDTree,
+    cartesian_lattice_shifts,
+    displacements_mic as _arrayff_displacements_mic,
+    wrap_positions_periodic,
+)
 
 __all__ = [
     "PeriodicImageTree",
@@ -44,15 +48,6 @@ def is_periodic(cell: np.ndarray | None, pbc: np.ndarray | None = None) -> bool:
     return bool(np.any(pbc))
 
 
-def _axis_mask(pbc: np.ndarray | None) -> np.ndarray | bool:
-    if pbc is None:
-        return True
-    mask = np.asarray(pbc, dtype=bool)
-    if mask.shape != (3,):
-        raise ValueError(f"pbc must be (3,), got {mask.shape}.")
-    return mask
-
-
 def displacements_mic(
     vectors: np.ndarray,
     cell: np.ndarray | None = None,
@@ -74,79 +69,10 @@ def displacements_mic(
         raise ValueError(f"The last axis must be 3, got {v.shape}.")
     if not is_periodic(cell, pbc):
         return v.copy()
-    c = np.asarray(cell, dtype=float)
-    mask = _axis_mask(pbc)
-    axes = np.ones(3, dtype=bool) if mask is True else mask
-    if _is_orthorhombic(c):
-        # Exact minimum image for a diagonal cell: wrap each periodic axis
-        # independently. ASE's general path runs a Minkowski reduction per
-        # call, which dominates small evaluations such as a slab cross block.
-        lengths = np.diag(c)
-        out = v.copy()
-        for axis in np.flatnonzero(axes):
-            length = lengths[axis]
-            out[..., axis] -= length * np.round(out[..., axis] / length)
-        return out
-    flat = v.reshape(-1, 3)
-    out = _general_mic(flat, c, axes)
-    return out.reshape(v.shape)
-
-
-_REDUCED: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
-_REDUCED_LIMIT = 64
-
-
-def _reduced_cell(
-    cell: np.ndarray, pbc: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return the cached Minkowski-reduced cell and its image vectors.
-
-    ASE's ``find_mic`` reduces the cell on every call; the screening loop
-    asks for the same cell thousands of times, so the reduction and the
-    Voronoi-relevant translations are memoised by the exact cell bytes.
-    """
-    key = cell.tobytes() + pbc.tobytes()
-    hit = _REDUCED.get(key)
-    if hit is not None:
-        return hit
-    rcell, _ = minkowski_reduce(complete_cell(cell), pbc=pbc)
-    ranges = [np.arange(-1 * p, p + 1) for p in pbc]
-    hkls = np.array([(0, 0, 0)] + list(itertools.product(*ranges)))
-    if len(_REDUCED) >= _REDUCED_LIMIT:
-        _REDUCED.clear()
-    _REDUCED[key] = (rcell, hkls @ rcell)
-    return _REDUCED[key]
-
-
-def _general_mic(
-    v: np.ndarray, cell: np.ndarray, axes: np.ndarray
-) -> np.ndarray:
-    """Return ``ase.geometry.find_mic(v, cell, axes)[0]`` with a cached cell.
-
-    The steps mirror ASE (naive wrap when it is provably safe for a fully
-    periodic cell, otherwise the Minkowski path) so the result is identical.
-    """
-    pbc = np.asarray(cell, dtype=bool).any(1) & np.asarray(axes, dtype=bool)
-    if not pbc.any() or len(v) == 0:
-        return v.copy()
-    if pbc.all():
-        frac = np.linalg.solve(cell.T, v.T).T
-        frac -= np.floor(frac + 0.5)
-        vmin = frac @ cell
-        lengths = np.linalg.norm(cell, axis=1)
-        if (np.linalg.norm(vmin, axis=1) < 0.5 * lengths.min()).all():
-            return vmin
-    rcell, vrvecs = _reduced_cell(cell, pbc)
-    positions = wrap_positions(v, rcell, pbc=pbc, eps=0)
-    x = positions + vrvecs[:, None]
-    indices = np.argmin(np.linalg.norm(x, axis=2), axis=0)
-    return x[indices, np.arange(len(positions)), :]
-
-
-def _is_orthorhombic(cell: np.ndarray, tol: float = 1e-10) -> bool:
-    """Return whether the cell matrix is diagonal with positive lengths."""
-    off = cell - np.diag(np.diag(cell))
-    return bool(np.all(np.abs(off) < tol) and np.all(np.diag(cell) > tol))
+    mask = None if pbc is None else np.asarray(pbc, dtype=bool)
+    if mask is not None and mask.shape != (3,):
+        raise ValueError(f"pbc must be (3,), got {mask.shape}.")
+    return _arrayff_displacements_mic(v, cell, mask)
 
 
 def lattice_shifts(
@@ -156,7 +82,7 @@ def lattice_shifts(
     *,
     inverse: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return the lattice translations that can bring an image within reach.
+    """Return Cartesian lattice translations that bring images within reach.
 
     Args:
         cell: ``(3, 3)`` cell matrix.
@@ -176,41 +102,15 @@ def lattice_shifts(
     )
     if not mask.any() or abs(float(np.linalg.det(matrix))) <= 1e-12:
         return np.zeros((1, 3), dtype=float)
-    inv = np.linalg.inv(matrix) if inverse is None else inverse
-    spacing = 1.0 / np.linalg.norm(inv.T, axis=1)
-    counts = np.where(
-        mask, 1 + np.ceil(float(reach) / spacing).astype(int), 0
-    )
-    ranges = [
-        np.arange(-int(count), int(count) + 1, dtype=int)
-        for count in counts
-    ]
-    grid = np.stack(np.meshgrid(*ranges, indexing="ij"), axis=-1).reshape(
-        -1, 3
-    )
-    return grid.astype(float) @ matrix
-
-
-def wrap_positions_periodic(
-    positions: np.ndarray,
-    cell: np.ndarray,
-    inverse: np.ndarray,
-    axes: np.ndarray,
-) -> np.ndarray:
-    """Wrap Cartesian positions into the cell along ``axes``."""
-    frac = np.asarray(positions, dtype=float) @ inverse
-    frac[:, axes] -= np.floor(frac[:, axes])
-    return frac @ cell
+    return cartesian_lattice_shifts(matrix, mask, float(reach), inverse=inverse)
 
 
 class PeriodicImageTree:
-    """Cached neighbour tree over the periodic images of a rigid point set.
+    """Cached neighbour tree backed by :class:`arrayff.neighbors.MICKDTree`.
 
-    The points are wrapped into the cell, replicated over the translations
-    that can bring an image within ``cutoff`` of a wrapped query point and
-    stored in a :class:`scipy.spatial.cKDTree`. Repeated queries against
-    the same rigid block then avoid rebuilding the tree and re-inverting
-    the cell.
+    Uses boundary-skin ghost pruning from :class:`arrayff.neighbors.MICKDTree`
+    while exposing the exact attribute surface and ``query_raw`` sign/order
+    convention expected by Adsorption's filters, fast keys and basin analysis.
     """
 
     def __init__(
@@ -228,18 +128,18 @@ class PeriodicImageTree:
             pbc: ``(3,)`` periodic-axis mask, or ``None`` for all axes.
             cutoff: Search cutoff in Angstrom.
         """
-        from scipy.spatial import cKDTree  # noqa: PLC0415
-
         points = np.asarray(positions, dtype=float)
         self.n = int(len(points))
         self.cutoff = float(cutoff)
         self.periodic = cell is not None and is_periodic(cell, pbc)
         if not self.periodic:
-            self.cell = None
-            self.inverse = None
+            self.cell: np.ndarray | None = None
+            self.inverse: np.ndarray | None = None
             self.axes = np.zeros(3, dtype=bool)
             self.shifts = np.zeros((1, 3), dtype=float)
-            wrapped = points
+            self._tree = MICKDTree(
+                points, cell=None, pbc=False, cutoff=self.cutoff
+            )
         else:
             assert cell is not None
             self.cell = np.asarray(cell, dtype=float)
@@ -253,12 +153,11 @@ class PeriodicImageTree:
             self.shifts = lattice_shifts(
                 self.cell, self.axes, self.cutoff, inverse=self.inverse
             )
-            wrapped = self.wrap(points)
-        self.owner = np.tile(np.arange(self.n, dtype=int), len(self.shifts))
-        images = (
-            wrapped[None, :, :] + self.shifts[:, None, :]
-        ).reshape(-1, 3)
-        self.tree = cKDTree(images)
+            self._tree = MICKDTree(
+                points, cell=self.cell, pbc=self.axes, cutoff=self.cutoff
+            )
+        self.owner = np.asarray(self._tree._orig, dtype=int)
+        self.tree = self._tree._tree
 
     def wrap(self, positions: np.ndarray) -> np.ndarray:
         """Wrap positions into the cell along the periodic axes."""
@@ -292,26 +191,14 @@ class PeriodicImageTree:
             tuple: Owner block index, adsorbate index, distance and optionally
             the adsorbate-minus-image displacement vectors.
         """
-        points = (
-            np.asarray(adsorbate, dtype=float)
-            if wrapped
-            else self.wrap(adsorbate)
+        ads, owner, distance, delta = self._tree.query_all_images(
+            adsorbate,
+            cutoff=self.cutoff,
+            wrapped=wrapped,
+            vector_convention="query_minus_target",
         )
-        found = self.tree.query_ball_point(points, self.cutoff)
-        counts = np.fromiter(
-            (len(neighbors) for neighbors in found), dtype=int, count=len(found)
-        )
-        if counts.sum() == 0:
-            empty = np.zeros(0, dtype=int)
-            zeros = np.zeros((0, 3), dtype=float)
-            if return_vectors:
-                return empty, empty, np.zeros(0, dtype=float), zeros
-            return empty, empty, np.zeros(0, dtype=float)
-        image = np.concatenate([np.asarray(f, dtype=int) for f in found])
-        ads = np.repeat(np.arange(len(points)), counts)
-        owner = self.owner[image]
-        delta = points[ads] - self.tree.data[image]
-        distance = np.linalg.norm(delta, axis=1)
+        owner_i = np.asarray(owner, dtype=int)
+        ads_i = np.asarray(ads, dtype=int)
         if return_vectors:
-            return owner, ads, distance, delta
-        return owner, ads, distance
+            return owner_i, ads_i, distance, delta
+        return owner_i, ads_i, distance

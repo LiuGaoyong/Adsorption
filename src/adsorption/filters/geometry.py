@@ -201,9 +201,12 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         """
         super().__init__(record_key=record_key, key_cutoff=key_cutoff)
         if sigma is None:
-            sigma = {
-                i: KIM_LJ_PARAMETERS[i][2] for i in KIM_LJ_PARAMETERS
-            }
+            from ase.data import covalent_radii as cov_r  # noqa: PLC0415
+
+            sigma = {i: KIM_LJ_PARAMETERS[i][2] for i in KIM_LJ_PARAMETERS}
+            for z in range(1, len(cov_r)):
+                if z not in sigma and float(cov_r[z]) > 0.0:
+                    sigma[z] = 2.0 * float(cov_r[z])
         if not sigma:
             raise ValueError("sigma must not be empty.")
         values = {int(key): float(value) for key, value in sigma.items()}

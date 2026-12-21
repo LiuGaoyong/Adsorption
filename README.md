@@ -375,6 +375,20 @@ relaxations are left to `relax.sbatch` in each case folder.
   variables: on another cluster edit them by hand in the files that
   `cluster.env` lists, then rerun `python build_refs.py build`.
 
+## Version Compatibility
+
+`Adsorption` depends on [`graphatoms`](https://pypi.org/project/graphatoms/#history) and [`arrayff`](https://pypi.org/project/arrayff/#history). Verified [PyPI](https://pypi.org/project/adsorption/#history) version combinations:
+
+| [`adsorption`](https://pypi.org/project/adsorption/#history) | Python | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
+| --- | --- | --- | --- | --- |
+| `>0.3.3` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>4.1.0` (`HEAD`) | `>0.3.0` (`HEAD`) | Delegates parallel/MIC/optimization to `arrayff`; consolidates site finders & pose generation |
+| `0.3.3` (Latest PyPI) | `3.12 - 3.13` | `4.1.0` | `0.2.0 - 0.3.0` | Rigid-substrate BLISS & local BLISS deduplication (`graphatoms>=4.1.0`) |
+| `0.3.2` | `3.12 - 3.13` | `4.0.0` | `0.2.0 - 0.3.0` | Adapted to `graphatoms 4.0` and `arrayff>=0.2` |
+| `0.3.1` | `3.12 - 3.13` | `3.1.0 - 3.1.1` | `0.0.2 - 0.1.0` | Adds `d_mode="adaptive"`; incompatible with `graphatoms>=4.0` |
+| `0.2.0 - 0.3.0` | `3.12 - 3.13` | `3.0.0 - 3.1.1` | `0.0.2 - 0.1.0` | First `adsorption` series using `arrayff` |
+| `0.0.4 - 0.1.2` | `3.12 - 3.13` (`3.10+` for `0.0.4 - 0.0.5`) | `1.1.0 - 2.3.3` (`>=1.1.3` for `0.0.6 - 0.1.2`) | — | Legacy WL era; prior to `arrayff` |
+| `0.0.1 - 0.0.3` | `>=3.10` (`>=3.9` for `0.0.1`) | `0.0.2 - 1.0.0` (`0.0.1` standalone) | — | Initial prototype releases |
+
 ## Citation and license
 
 Code: <https://github.com/LiuGaoyong/Adsorption>, GPL-3.0-or-later.

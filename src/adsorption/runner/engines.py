@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from arrayff.parallel.streaming import ReorderBuffer
 from ase import Atoms
 from ase.db import connect
 from joblib import Parallel, cpu_count, delayed
@@ -497,8 +498,7 @@ def _run_ray(
                 )
             )
         pool = ActorPool(actors)
-        buffer: dict[int, _IntervalBatch] = {}
-        next_ordinal = 0
+        reorder: ReorderBuffer[_IntervalBatch] = ReorderBuffer()
         pending = 0
         exhausted = False
         tasks = iter(ranges)
@@ -513,7 +513,7 @@ def _run_ray(
                     while (
                         not exhausted
                         and pending < window
-                        and len(buffer) < buffer_limit
+                        and len(reorder) < buffer_limit
                     ):
                         try:
                             item = next(tasks)
@@ -527,20 +527,19 @@ def _run_ray(
                     batch = pool.get_next_unordered()
                     pending -= 1
                     ordinal = ordinal_by_start[int(batch.start)]
-                    buffer[ordinal] = batch
-                    while next_ordinal in buffer:
+                    reorder.push(ordinal, batch)
+                    for ready in reorder.drain_ready():
                         _consume_batch(
-                            buffer.pop(next_ordinal),
+                            ready,
                             storage=storage,
                             records_stream=records_stream,
                             database=database,
                             dedup=dedup,
                             totals=totals,
                         )
-                        next_ordinal += 1
-                for ordinal in sorted(buffer):
+                for ready in reorder.drain_remaining():
                     _consume_batch(
-                        buffer.pop(ordinal),
+                        ready,
                         storage=storage,
                         records_stream=records_stream,
                         database=database,
@@ -654,24 +653,22 @@ def _run_chunks(
                         totals=totals,
                     )
                 return
-            buffer: dict[int, _IntervalBatch] = {}
-            next_ordinal = 0
+            reorder: ReorderBuffer[_IntervalBatch] = ReorderBuffer()
             for batch in batches:
                 ordinal = ordinal_by_start[int(batch.start)]
-                buffer[ordinal] = batch
-                while next_ordinal in buffer:
+                reorder.push(ordinal, batch)
+                for ready in reorder.drain_ready():
                     _consume_batch(
-                        buffer.pop(next_ordinal),
+                        ready,
                         storage=storage,
                         records_stream=records_stream,
                         database=database,
                         dedup=dedup if keep_accepted else None,
                         totals=totals,
                     )
-                    next_ordinal += 1
-            for ordinal in sorted(buffer):
+            for ready in reorder.drain_remaining():
                 _consume_batch(
-                    buffer.pop(ordinal),
+                    ready,
                     storage=storage,
                     records_stream=records_stream,
                     database=database,
