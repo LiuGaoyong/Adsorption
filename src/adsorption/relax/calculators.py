@@ -59,12 +59,13 @@ def _nequip(options: Mapping[str, Any]) -> Calculator:
 
     apply_thread_budget()
 
-    if hasattr(NequIPCalculator, "from_deployed_model"):
+    from_deployed = getattr(NequIPCalculator, "from_deployed_model", None)
+    if callable(from_deployed):
         call: dict[str, Any] = {"model_path": str(model_path), "device": device}
         for name in ("species_to_type_name", "chemical_symbols"):
             if values.get(name) is not None:
                 call[name] = values[name]
-        return NequIPCalculator.from_deployed_model(**call)
+        return from_deployed(**call)  # type: ignore[return-value]
     if not hasattr(NequIPCalculator, "from_compiled_model"):
         raise ImportError(
             "This NequIP version exposes neither from_deployed_model nor "

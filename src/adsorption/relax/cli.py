@@ -38,7 +38,7 @@ import yaml
 
 from adsorption.analysis.labels import LabelThresholds
 from adsorption.analysis.recall import analyse_runs, load_run, write_report
-from adsorption.relax.relax import RelaxSettings, run_relax
+from adsorption.relax.relax import ENGINES, RelaxSettings, run_relax
 
 __all__ = ["main"]
 
@@ -68,10 +68,13 @@ def _pick(
 def _run(args: argparse.Namespace) -> int:
     """Run the ``run`` subcommand."""
     config = _load_yaml(args.config)
-    node = config.get("calculator", {})
-    if isinstance(node, str):
-        node = {"name": node}
-    options = dict(node.get("options") or {})
+    node_raw = config.get("calculator", {})
+    node: dict[str, Any] = (
+        {"name": node_raw}
+        if isinstance(node_raw, str)
+        else dict(node_raw or {})
+    )
+    options: dict[str, Any] = dict(node.get("options") or {})
     for name in ("model_path", "device"):
         value = getattr(args, name)
         if value is not None:
@@ -94,6 +97,9 @@ def _run(args: argparse.Namespace) -> int:
         lj_fmax=float(_pick(args, config, "lj_fmax", 0.05)),
         lj_max_steps=int(_pick(args, config, "lj_max_steps", 100)),
         lj_optimizer=str(_pick(args, config, "lj_optimizer", "BFGS")),
+        desorb_early_stop=bool(
+            args.desorb_early_stop or config.get("desorb_early_stop", False)
+        ),
     )
     inputs = list(args.inputs) or list(config.get("inputs") or [])
     if not inputs:
@@ -110,9 +116,14 @@ def _run(args: argparse.Namespace) -> int:
         cpus_per_actor=_pick(args, config, "cpus_per_actor", None),
         gpus_per_actor=float(_pick(args, config, "gpus_per_actor", 0.0)),
         ray_address=_pick(args, config, "ray_address", None),
+        cluster_address=_pick(args, config, "cluster_address", None),
+        scheduler_file=_pick(args, config, "scheduler_file", None),
+        interface=_pick(args, config, "interface", None),
         resume=not args.no_resume,
         n_substrate=_pick(args, config, "n_substrate", None),
         reference=bool(args.reference or config.get("reference", False)),
+        flush_every=int(_pick(args, config, "flush_every", 16)),
+        seed_from=_pick(args, config, "seed_from", None),
     )
     print(
         f"relaxed={summary['n_relaxed']} skipped={summary['n_skipped']} "
@@ -259,14 +270,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--engine",
-        choices=("auto", "serial", "joblib", "ray"),
-        help="auto: serial for one job, else ray if installed, else joblib",
+        choices=ENGINES,
+        help="auto: serial for one job, else ray if installed, else joblib; "
+        "also supports multiprocessing, dask, dask-mpi, mpi",
     )
     run.add_argument(
         "--cpus-per-actor",
         dest="cpus_per_actor",
         type=int,
-        help="CPUs (and Torch threads) of every Ray actor (default: 1)",
+        help="CPUs (and Torch threads) per persistent worker (default: 1)",
     )
     run.add_argument(
         "--gpus-per-actor",
@@ -278,6 +290,21 @@ def _parser() -> argparse.ArgumentParser:
         "--ray-address",
         dest="ray_address",
         help="address of a running Ray cluster; default: a local instance",
+    )
+    run.add_argument(
+        "--cluster-address",
+        dest="cluster_address",
+        help="address of a running Ray or Dask cluster",
+    )
+    run.add_argument(
+        "--scheduler-file",
+        dest="scheduler_file",
+        help="Dask scheduler JSON file path for multi-node Slurm HPC runs",
+    )
+    run.add_argument(
+        "--interface",
+        dest="interface",
+        help="network interface for Dask / dask-mpi communication",
     )
     run.add_argument(
         "--threads-per-worker",
@@ -295,6 +322,23 @@ def _parser() -> argparse.ArgumentParser:
         "--reference",
         action="store_true",
         help="also relax the clean substrate and the gas molecule",
+    )
+    run.add_argument(
+        "--desorb-early-stop",
+        dest="desorb_early_stop",
+        action="store_true",
+        help="stop relaxation early when the adsorbate clearly desorbs",
+    )
+    run.add_argument(
+        "--flush-every",
+        dest="flush_every",
+        type=int,
+        help="flush relax.jsonl and relaxed.xyz every N frames (default: 16)",
+    )
+    run.add_argument(
+        "--seed-from",
+        dest="seed_from",
+        help="initialize coordinates from a prior relaxed.xyz or run dir",
     )
     run.set_defaults(handler=_run)
 

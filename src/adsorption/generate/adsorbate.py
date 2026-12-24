@@ -32,9 +32,11 @@ from adsorption.geometry.placement import (
 )
 from adsorption.utils.rdutils import (
     generate_conformers,
+    has_intramolecular_clash,
     moving_indices,
     prepare_source,
     rotatable_bonds,
+    rotor_dihedrals_auto,
     rotor_order,
 )
 
@@ -373,9 +375,15 @@ def _apply_dihedrals(
 
 
 def _normalize_dihedral_spec(value: Any) -> Any:
-    """Normalize a rotor declaration into int, float or nested tuples."""
+    """Normalize a rotor declaration into ``'auto'``, int, float or tuples."""
     if isinstance(value, bool):
         raise TypeError("dihedrals must not contain a boolean.")
+    if isinstance(value, str):
+        if value.strip().lower() == "auto":
+            return "auto"
+        raise ValueError(
+            f"String dihedrals must be 'auto', got {value!r}."
+        )
     if isinstance(value, (int, np.integer)):
         return int(value)
     if isinstance(value, (float, np.floating)):
@@ -386,14 +394,14 @@ def _normalize_dihedral_spec(value: Any) -> Any:
             raise ValueError("dihedrals must not be empty.")
         return items
     raise TypeError(
-        "dihedrals must be an integer count, an angle, or a sequence of "
-        f"those, got {type(value)}."
+        "dihedrals must be 'auto', an integer count, an angle, or a sequence "
+        f"of those, got {type(value)}."
     )
 
 
 def _dihedral_payload(value: Any) -> Any:
     """Return a JSON-serialisable view of a normalized declaration."""
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float, str)):
         return value
     return [_dihedral_payload(item) for item in value]
 
@@ -613,9 +621,11 @@ class RotamerEnsemble(AdsorbateSource):
     """
 
     source: str | Atoms | object
-    dihedrals: int | float | Sequence[Any] = 3
+    dihedrals: int | float | str | Sequence[Any] = 3
     max_rotamers: int = 64
     prune_rmsd: float = 0.0
+    filter_clashes: bool = False
+    clash_scale: float = 0.65
     seed: int = 20261030
     charge: int = 0
     anchor: Anchor | ResolvedAnchor = "com"
@@ -633,6 +643,10 @@ class RotamerEnsemble(AdsorbateSource):
             )
         if float(self.prune_rmsd) < 0.0:
             raise ValueError("prune_rmsd must be non-negative.")
+        if not np.isfinite(self.clash_scale) or float(self.clash_scale) <= 0.0:
+            raise ValueError(
+                f"clash_scale must be positive, got {self.clash_scale}."
+            )
         normalized = _normalize_dihedral_spec(self.dihedrals)
         if isinstance(normalized, int) and normalized < 1:
             raise ValueError(
@@ -670,7 +684,10 @@ class RotamerEnsemble(AdsorbateSource):
                     },
                 ),
             )
-        grids = _grids(self.dihedrals, len(rotors))
+        if self.dihedrals == "auto":
+            grids = rotor_dihedrals_auto(molecule, rotors)
+        else:
+            grids = _grids(self.dihedrals, len(rotors))
         sizes = [len(grid) for grid in grids]
         total = math.prod(sizes)
         cap = int(self.max_rotamers)
@@ -679,7 +696,11 @@ class RotamerEnsemble(AdsorbateSource):
             # Oversample the stratified selection so that pruning and
             # deduplication act before the cap, then truncate to the cap.
             selection = "halton"
-            pruning = float(self.prune_rmsd) > 0.0 or bool(self.deduplicate)
+            pruning = (
+                float(self.prune_rmsd) > 0.0
+                or bool(self.deduplicate)
+                or bool(self.filter_clashes)
+            )
             n_select = min(total, cap * (self.OVERSAMPLE if pruning else 1))
             index_combinations = _stratified_combinations(sizes, n_select)
         else:
@@ -694,7 +715,14 @@ class RotamerEnsemble(AdsorbateSource):
             )
             work = atoms.copy()
             _apply_dihedrals(work, molecule, rotors, combination)
+            if self.filter_clashes and has_intramolecular_clash(
+                work, molecule, scale=float(self.clash_scale)
+            ):
+                continue
             records.append((combination, work))
+        if not records:
+            # Never return an empty ensemble: fall back to the reference frame.
+            records.append((tuple(0.0 for _ in rotors), atoms.copy()))
         if float(self.prune_rmsd) > 0.0:
             kept: list[tuple[tuple[float, ...], Atoms]] = []
             for record in records:

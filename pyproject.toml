@@ -9,7 +9,7 @@ Issues = "https://github.com/LiuGaoyong/Adsorption/issues/"
 
 [project]
 name = "adsorption"
-version = "0.3.3"
+version = "0.4.0"
 readme = "README.md"
 description = "Adsorption Based on ASE."
 keywords = ["chemistry", "adsorption"]
@@ -25,13 +25,13 @@ requires-python = ">=3.12, <3.14"
 license = "GPL-3.0-or-later"
 dependencies = [
     "ase",
-    "arrayff>=0.2",
+    "arrayff>=0.4.1",
+    "graphatoms>=4.2.0",
     "joblib",
     "numpy",
     "scipy",
     "scikit-learn",
     "typing-extensions",
-    "graphatoms>=4.1.0",
     "rdkit>=2025",
     'hydra-core',
     "pyyaml>=6",
@@ -41,6 +41,14 @@ dependencies = [
 nequip = ["nequip>=0.17.0"]
 docs = ["python-docx>=1.1"]
 ray = ["ray>=2.50"]
+dask = ["dask>=2024.1", "distributed>=2024.1"]
+dask-mpi = [
+    "dask-mpi>=2022.4",
+    "mpi4py>=3.1",
+    "dask>=2024.1",
+    "distributed>=2024.1",
+]
+mpi = ["mpi4py>=3.1"]
 acat = ["acat>=2.0"]
 pymatgen = ["pymatgen>=2023.6"]
 
@@ -52,6 +60,7 @@ adsorption-relax = "adsorption.relax.cli:main"
 [dependency-groups]
 dev = [
     "ruff>=0.11",
+    "pyright>=1.1.400",
     "pytest>=8.3",
     "pytest-xdist",
     "jupyterlab",
@@ -90,6 +99,13 @@ ignore = ["F722", 'D100']
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
+[tool.pyright]
+include = ["src/adsorption"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+reportMissingTypeStubs = "none"
+reportPrivateImportUsage = "none"
+
 [tool.pixi.package]
 
 [tool.pixi.package.build]
@@ -106,9 +122,9 @@ platforms = ["linux-64", "osx-arm64"]
 [tool.pixi.pypi-dependencies]
 adsorption = { path = ".", editable = true }
 # Temporarily resolved from PyPI while conda-forge CDN finishes indexing
-# noarch/graphatoms-4.1.0-pyhc364b38_0.conda; move back to
-# [tool.pixi.dependencies] and re-run `pixi lock` once available on CDN.
-graphatoms = ">=4.1.0"
+# newer releases; move back to [tool.pixi.dependencies] once available.
+graphatoms = ">=4.2.0"
+arrayff = ">=0.4.1"
 
 [tool.pixi.environments]
 default = { solve-group = "default" }
@@ -120,7 +136,6 @@ test = "pytest -s -vv"
 [tool.pixi.dependencies]
 python = ">=3.12, <3.14"
 ase = ">=3.28.0,<4"
-arrayff = ">=0.2"
 joblib = ">=0.0"
 numpy = ">=0.0"
 scipy = ">=0.0"

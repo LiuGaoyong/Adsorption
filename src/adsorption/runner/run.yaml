@@ -101,20 +101,24 @@ outputs: ./runs
 
 parallel:
   # auto: use Ray when it is importable, otherwise joblib; a single job
-  # (n_jobs: 1) stays in this process. Set to "ray" or "joblib" to force
-  # one engine.
+  # (n_jobs: 1) stays in this process. Also supports "serial",
+  # "multiprocessing", "joblib", "ray", "dask", "dask-mpi", and "mpi".
   engine: auto
-  # Worker count; with Ray this is the number of filter actors.
+  # Worker count; with Ray/Dask/multiprocessing this is the worker pool size.
   n_jobs: -1
-  # joblib backend; ignored by Ray.
+  # joblib backend; ignored by non-joblib engines.
   backend: loky
   # BLAS/Torch threads per worker; with Ray this is also the number of CPUs
   # reserved by each actor.
   threads_per_worker: 1
-  # Chunks per worker (joblib) or in-flight tasks per actor (Ray).
+  # Chunks per worker (joblib) or in-flight tasks per worker.
   chunk_factor: 4
-  # Ray cluster address; null starts a local Ray instance sized from n_jobs.
+  # Cluster address (Ray or Dask); null starts a local instance sized from n_jobs.
   ray_address: null
+  address: null
+  # Optional Dask scheduler file and network interface for Slurm HPC runs.
+  scheduler_file: null
+  interface: null
 
 hydra:
   job:

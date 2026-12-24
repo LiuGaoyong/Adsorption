@@ -283,10 +283,48 @@ class Sampling:
     d_mode: DistanceMode = DEFAULT_D_MODE
     d_floor: float = DEFAULT_D_FLOOR
     d_pad: float = DEFAULT_D_PAD
+    d_step: float | None = None
     distances: Sequence[float] | np.ndarray | None = None
     orientation: RotationSet | None = None
     orientation_kind: OrientationShape = "auto"
     grid: DirectionGrid | None = None
+
+    @classmethod
+    def from_ladder(
+        cls,
+        level: str | float,
+        *,
+        hemisphere: bool = True,
+        include_normal: bool = True,
+        d_mode: DistanceMode = DEFAULT_D_MODE,
+        d_min: float | None = DEFAULT_D_MIN,
+        d_max: float = DEFAULT_D_MAX,
+        d_step: float | None = None,
+        d_floor: float = DEFAULT_D_FLOOR,
+        d_pad: float = DEFAULT_D_PAD,
+        d_contact_scale: float = DEFAULT_D_CONTACT_SCALE,
+        orientation_kind: OrientationShape = "auto",
+        grid: DirectionGrid | None = None,
+    ) -> Sampling:
+        """Construct a balanced :class:`Sampling` from ladder rung or angle."""
+        from adsorption.generate.ladder import (  # noqa: PLC0415
+            sampling_from_ladder,
+        )
+
+        return sampling_from_ladder(
+            level,
+            hemisphere=hemisphere,
+            include_normal=include_normal,
+            d_mode=d_mode,
+            d_min=d_min,
+            d_max=d_max,
+            d_step=d_step,
+            d_floor=d_floor,
+            d_pad=d_pad,
+            d_contact_scale=d_contact_scale,
+            orientation_kind=orientation_kind,
+            grid=grid,
+        )
 
     def __post_init__(self) -> None:
         """Validate the sizes and the scalar parameters."""
@@ -331,6 +369,12 @@ class Sampling:
             value = float(getattr(self, name))
             if not np.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be non-negative, got {value}.")
+        if self.d_step is not None:
+            step = float(self.d_step)
+            if not np.isfinite(step) or step <= 0.0:
+                raise ValueError(
+                    f"d_step must be positive or None, got {self.d_step}."
+                )
         if self.d_mode == "adaptive" and self.distances is not None:
             raise ValueError(
                 "An explicit distance array cannot be combined with "
@@ -406,10 +450,19 @@ class Sampling:
             return np.asarray(self.distances, dtype=float)
         if self.adaptive:
             high = self._adaptive_hi(rigid)
+            span_hi = max(high, float(self.d_floor))
+            if self.d_step is not None:
+                n_pts = max(
+                    2,
+                    int(round((span_hi - float(self.d_floor)) / self.d_step))
+                    + 1,
+                )
+            else:
+                n_pts = int(self.n_d)
             return distance_array(
                 float(self.d_floor),
-                max(high, float(self.d_floor)),
-                n=int(self.n_d),
+                span_hi,
+                n=n_pts,
             )
         if self.d_min is None:
             if site is None:
@@ -439,6 +492,14 @@ class Sampling:
                 f"The distance array is empty: the lower bound {d_min:.3f} A "
                 f"exceeds d_max={d_max:.3f} A. Raise d_max or set d_min."
             )
+        if self.d_step is not None:
+            if d_max <= d_min:
+                n_pts = 1
+            else:
+                n_pts = max(
+                    2, int(round((d_max - d_min) / float(self.d_step))) + 1
+                )
+            return distance_array(d_min, d_max, n=n_pts)
         return distance_array(d_min, d_max, n=int(self.n_d))
 
     def _adaptive_hi(self, rigid: RigidAdsorbate) -> float:
@@ -532,4 +593,6 @@ class Sampling:
         }
         if self.include_normal:
             sig["include_normal"] = True
+        if self.d_step is not None:
+            sig["d_step"] = float(self.d_step)
         return sig

@@ -22,11 +22,13 @@ __all__ = [
     "atoms_from_smiles",
     "embed",
     "generate_conformers",
+    "has_intramolecular_clash",
     "mol_from_atoms",
     "moving_indices",
     "prepare_source",
     "rdkit_graph",
     "rotatable_bonds",
+    "rotor_dihedrals_auto",
     "rotor_order",
     "smiles_from_mol",
     "to_ase",
@@ -220,6 +222,94 @@ def rotor_order(
         rotors,
         key=lambda rotor: max(depth.get(rotor[1], 0), depth.get(rotor[2], 0)),
     )
+
+
+def rotor_dihedrals_auto(
+    mol: Any,
+    rotors: Sequence[tuple[int, int, int, int]],
+) -> list[tuple[float, ...]]:
+    """Return hybridization-aware canonical torsion grids per rotatable bond.
+
+    Selects physically meaningful low-energy dihedral basins based on the
+    RDKit hybridization of the central bond atoms ``(a, b)``:
+
+    * ``sp3 - sp3`` -> staggered 3-fold ``(60.0, 180.0, 300.0)``;
+    * ``sp2 - sp2`` -> conjugated planar 2-fold ``(0.0, 180.0)``;
+    * ``sp3 - sp2`` (or ``sp2 - sp3``) -> 6-fold (0, 60, ..., 300 deg);
+    * fallback -> staggered 3-fold ``(60.0, 180.0, 300.0)``.
+
+    Args:
+        mol: RDKit molecule.
+        rotors: Dihedral quadruples ``(c, a, b, d)``.
+
+    Returns:
+        list[tuple[float, ...]]: One angle tuple per rotor.
+    """
+    from rdkit.Chem import HybridizationType  # noqa: PLC0415
+
+    grids: list[tuple[float, ...]] = []
+    for _, first, second, _ in rotors:
+        h1 = mol.GetAtomWithIdx(int(first)).GetHybridization()
+        h2 = mol.GetAtomWithIdx(int(second)).GetHybridization()
+        pair = {h1, h2}
+        if pair == {HybridizationType.SP2}:
+            grids.append((0.0, 180.0))
+        elif pair == {HybridizationType.SP3, HybridizationType.SP2}:
+            grids.append((0.0, 60.0, 120.0, 180.0, 240.0, 300.0))
+        else:
+            grids.append((60.0, 180.0, 300.0))
+    return grids
+
+
+def has_intramolecular_clash(
+    atoms: Atoms,
+    mol: Any,
+    *,
+    scale: float = 0.65,
+) -> bool:
+    """Return True if any non-bonded (1-4 or farther) pair clashes sterically.
+
+    Directly bonded (1-2) and geminal (1-3) pairs are excluded using the RDKit
+    molecular graph so covalent angles and rings never trigger false positives.
+
+    Args:
+        atoms: 3D conformer coordinates.
+        mol: RDKit molecule matching ``atoms`` atom ordering.
+        scale: Minimum allowed distance in units of covalent-radius sum.
+
+    Returns:
+        bool: True when an intramolecular steric clash is detected.
+    """
+    import numpy as np  # noqa: PLC0415
+    from ase.data import covalent_radii  # noqa: PLC0415
+
+    n = len(atoms)
+    if n < 4:
+        return False
+    adj: list[set[int]] = [set() for _ in range(n)]
+    for bond in mol.GetBonds():
+        u = int(bond.GetBeginAtomIdx())
+        v = int(bond.GetEndAtomIdx())
+        adj[u].add(v)
+        adj[v].add(u)
+    excluded: set[tuple[int, int]] = set()
+    for u in range(n):
+        for v in adj[u]:
+            excluded.add((min(u, v), max(u, v)))
+            for w in adj[v]:
+                if w != u:
+                    excluded.add((min(u, w), max(u, w)))
+    pos = np.asarray(atoms.positions, dtype=float)
+    radii = np.asarray(covalent_radii[atoms.numbers], dtype=float)
+    thr = float(scale)
+    for i in range(n):
+        for j in range(i + 1, n):
+            if (i, j) in excluded:
+                continue
+            d = float(np.linalg.norm(pos[j] - pos[i]))
+            if d < thr * (radii[i] + radii[j]):
+                return True
+    return False
 
 
 def prepare_source(

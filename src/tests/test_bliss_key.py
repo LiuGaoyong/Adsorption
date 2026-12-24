@@ -93,6 +93,8 @@ _RULES = [
 @pytest.mark.parametrize("bonds", _RULES, ids=lambda b: str(b["cfg"]))
 @pytest.mark.parametrize("digits", [None, 1])
 def test_bond_rules_match_graphatoms(bonds: dict, digits: int | None) -> None:
+    if bonds["method"] == "pymatgen":
+        pytest.importorskip("pymatgen")
     structures = _structures()
     for atoms in structures[:3] + structures[3::4]:
         want = _reference_with(atoms, digits, bonds)
@@ -103,6 +105,7 @@ def test_bond_rules_match_graphatoms(bonds: dict, digits: int | None) -> None:
 
 
 def test_pymatgen_strategy_instance_and_periodicity_checks() -> None:
+    pytest.importorskip("pymatgen")
     from pymatgen.analysis.local_env import CrystalNN, JmolNN
 
     gas = molecule("CH3CH2OH")

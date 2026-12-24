@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 from arrayff.interfaces.ase import ArrayFFCalculator
-from arrayff.models.pairwise.lj_kim import KIM_LJ_PARAMETERS
+from arrayff.models.pairwise import KIM_LJ_PARAMETERS
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.constraints import FixAtoms
@@ -467,7 +467,7 @@ class RigidSubstrateAdsorbateCalculator(Calculator):
             self.atoms.numbers,
             need_forces=need_forces,
         )
-        self.results = {"energy": float(energy)}
+        self.results: dict[str, Any] = {"energy": float(energy)}
         if need_forces and forces is not None:
             self.results["forces"] = forces
 
@@ -501,7 +501,7 @@ class RigidSubstrateLJCalculator(Calculator):
         energy, forces = self._evaluator.energy_forces(
             self.atoms, self._n_substrate, need_forces=need_forces
         )
-        self.results = {"energy": float(energy)}
+        self.results: dict[str, Any] = {"energy": float(energy)}
         if need_forces and forces is not None:
             self.results["forces"] = forces
 

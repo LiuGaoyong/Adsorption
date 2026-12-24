@@ -56,6 +56,8 @@ from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii
 from ase.neighborlist import neighbor_list
 
+from adsorption.geometry.mic import displacements_mic, is_periodic
+
 __all__ = [
     "adsorbate_azimuth",
     "adsorbate_tilt",
@@ -80,16 +82,65 @@ def _tags(value: Any) -> set[int]:
     return {int(item) for item in value}
 
 
-def _lateral_images(atoms: Atoms, indices: np.ndarray) -> np.ndarray:
-    """Return the lateral positions of some atoms and their 3x3 images."""
-    points = atoms.positions[indices, :2]
-    if not np.any(atoms.pbc[:2]):
+def _unwrap_adsorbate_positions(atoms: Atoms, n_substrate: int) -> np.ndarray:
+    """Return MIC-unwrapped adsorbate positions using a Prim spanning tree."""
+    pos = np.asarray(atoms.positions[n_substrate:], dtype=float).copy()
+    m = len(pos)
+    if m <= 1:
+        return pos
+    cell = np.asarray(atoms.cell.array, dtype=float)
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    if not is_periodic(cell, pbc):
+        return pos
+    # Build pairwise MIC vectors and unwrap along a minimum spanning tree so
+    # large molecules straddling a periodic boundary stay intact.
+    diff = pos[None, :, :] - pos[:, None, :]
+    mic_diff = displacements_mic(diff, cell, pbc)
+    dists = np.linalg.norm(mic_diff, axis=-1)
+    unwrapped = np.empty_like(pos)
+    unwrapped[0] = pos[0]
+    visited = np.zeros(m, dtype=bool)
+    visited[0] = True
+    for _ in range(m - 1):
+        sub = dists[np.ix_(visited, ~visited)]
+        flat_idx = int(np.argmin(sub))
+        vis_idx = np.flatnonzero(visited)
+        unv_idx = np.flatnonzero(~visited)
+        r_loc, c_loc = divmod(flat_idx, len(unv_idx))
+        u = int(vis_idx[r_loc])
+        v = int(unv_idx[c_loc])
+        unwrapped[v] = unwrapped[u] + mic_diff[u, v]
+        visited[v] = True
+    return unwrapped
+
+
+def _lateral_images(
+    atoms: Atoms,
+    indices: np.ndarray,
+    *,
+    reference_xy: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return lateral positions and 3x3 images near ``reference_xy``."""
+    points = np.asarray(atoms.positions[indices, :2], dtype=float)
+    if not np.any(atoms.pbc[:2]) or len(points) == 0:
         return points
-    cell = atoms.cell.array
+    cell = np.asarray(atoms.cell.array, dtype=float)
+    base_shift = np.zeros(2, dtype=float)
+    if reference_xy is not None:
+        c2 = cell[:2, :2]
+        if abs(float(np.linalg.det(c2))) > 1e-12:
+            inv_c2 = np.linalg.inv(c2)
+            # Shift lattice origin to the cell containing reference_xy.
+            mean_pt = points.mean(axis=0)
+            ref_xy = np.asarray(reference_xy[:2], dtype=float)
+            delta_frac = (ref_xy - mean_pt) @ inv_c2
+            n_shift = np.where(atoms.pbc[:2], np.round(delta_frac), 0.0)
+            base_shift = n_shift @ c2
+    ranges = [(-1, 0, 1) if bool(atoms.pbc[ax]) else (0,) for ax in range(2)]
     shifts = [
-        first * cell[0, :2] + second * cell[1, :2]
-        for first in (-1, 0, 1)
-        for second in (-1, 0, 1)
+        base_shift + first * cell[0, :2] + second * cell[1, :2]
+        for first in ranges[0]
+        for second in ranges[1]
     ]
     return np.vstack([points + shift for shift in shifts])
 
@@ -103,9 +154,9 @@ def _neighbor_spacing(points: np.ndarray) -> float:
 
 
 def _heavy_centroid(atoms: Atoms, n_substrate: int) -> np.ndarray:
-    """Return the centroid of the heavy adsorbate atoms (all, if none)."""
-    numbers = atoms.numbers[n_substrate:]
-    positions = atoms.positions[n_substrate:]
+    """Return the MIC-unwrapped centroid of the heavy adsorbate atoms."""
+    numbers = np.asarray(atoms.numbers[n_substrate:], dtype=int)
+    positions = _unwrap_adsorbate_positions(atoms, n_substrate)
     heavy = numbers > 1
     return positions[heavy if heavy.any() else slice(None)].mean(axis=0)
 
@@ -145,11 +196,13 @@ def nearest_site(
             f"found {len(top)}."
         )
     centre = _heavy_centroid(atoms, n_substrate)[:2]
-    points = _lateral_images(atoms, top)
+    points = _lateral_images(atoms, top, reference_xy=centre)
     spacing = _neighbor_spacing(points)
     near = points[np.linalg.norm(points - centre, axis=1) < 2.5 * spacing]
     reach = float(neighbor_tol) * spacing
-    below = _lateral_images(atoms, np.flatnonzero(tags == int(below_tag)))
+    below = _lateral_images(
+        atoms, np.flatnonzero(tags == int(below_tag)), reference_xy=centre
+    )
 
     candidates: list[tuple[float, str]] = [
         (float(np.linalg.norm(point - centre)), "top") for point in near
@@ -217,7 +270,7 @@ def adsorbate_azimuth(
     row_angle = np.degrees(np.arctan2(row[1], row[0]))
 
     numbers = atoms.numbers[n_substrate:]
-    positions = atoms.positions[n_substrate:]
+    positions = _unwrap_adsorbate_positions(atoms, n_substrate)
     heavy = np.flatnonzero(numbers > 1)
     radii = covalent_radii[numbers]
     folded: list[float] = []
@@ -250,7 +303,7 @@ def adsorbate_tilt(atoms: Atoms, n_substrate: int) -> float:
     """
     n_substrate = int(n_substrate)
     heavy = atoms.numbers[n_substrate:] > 1
-    points = atoms.positions[n_substrate:][heavy]
+    points = _unwrap_adsorbate_positions(atoms, n_substrate)[heavy]
     if len(points) < 3:
         raise ValueError("The 'tilt' criterion needs three heavy atoms.")
     normal = np.linalg.svd(points - points.mean(axis=0))[2][-1]

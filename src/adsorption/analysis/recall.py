@@ -37,14 +37,19 @@ import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
 from ase.io import read
+from ase.units import kB
 
 from adsorption._json import to_jsonable
-from adsorption.analysis.basins import cluster_minima, fingerprint
+from adsorption.analysis.basins import (
+    classify_motifs_and_basins,
+    cluster_minima,
+    fingerprint,
+)
 from adsorption.analysis.criteria import matches_reference
 
 __all__ = [
@@ -85,7 +90,11 @@ def load_run(paths: Sequence[str | Path] | str | Path) -> list[Atoms]:
             source = source / "relaxed.xyz"
         if not source.exists():
             raise FileNotFoundError(f"No relaxed structures at {source}")
-        frames.extend(read(str(source), index=":"))
+        loaded = read(str(source), index=":")
+        if isinstance(loaded, Atoms):
+            frames.append(loaded)
+        else:
+            frames.extend(loaded)
     return frames
 
 
@@ -136,6 +145,9 @@ def _summarise_arms(
         rungs = {}
         for tag, members in arm["rungs"].items():
             recalls = [float(member["recall"]) for member in members]
+            b_recalls = [
+                float(member["boltzmann_recall"]) for member in members
+            ]
             rungs[tag] = {
                 "n_runs": len(members),
                 "n_relaxed_median": float(
@@ -144,6 +156,7 @@ def _summarise_arms(
                 "recall_median": float(np.median(recalls)),
                 "recall_min": float(min(recalls)),
                 "recall_max": float(max(recalls)),
+                "boltzmann_recall_median": float(np.median(b_recalls)),
                 "success_rate": float(
                     np.mean([bool(member["success"]) for member in members])
                 ),
@@ -166,23 +179,50 @@ def _summarise_arms(
     return summary
 
 
-def _coverage(counts: Sequence[int]) -> dict[str, Any]:
-    """Return the Good-Turing coverage and the Chao1 estimate."""
+def _coverage(
+    counts: Sequence[int], *, confidence: float = 0.95
+) -> dict[str, Any]:
+    """Return Good-Turing coverage, unseen-mass upper bound, and Chao1."""
     total = int(sum(counts))
     observed = len(counts)
     f1 = sum(1 for value in counts if value == 1)
     f2 = sum(1 for value in counts if value == 2)
+    chao1_bc = observed + f1 * (f1 - 1) / (2.0 * (f2 + 1))
     if f2 > 0:
         chao1 = observed + f1 * f1 / (2.0 * f2)
     else:
         chao1 = observed + f1 * (f1 - 1) / 2.0
+    if total > 0:
+        alpha = max(1e-6, min(0.5, 1.0 - float(confidence)))
+        # Good-Turing unseen probability mass upper bound:
+        # for f1 == 0 use the rule-of-three -ln(alpha)/N; otherwise combine
+        # the Good-Turing point estimate f1/N with its asymptotic SE.
+        if f1 == 0:
+            unseen_ub = min(1.0, -math.log(alpha) / total)
+        else:
+            from scipy.stats import norm  # noqa: PLC0415
+
+            z_val = float(norm.ppf(1.0 - alpha))
+            p_gt = f1 / total
+            var_gt = max(
+                0.0,
+                (f1 * (total - f1)) / (total**3)
+                + (2.0 * f2) / (total * total),
+            )
+            unseen_ub = min(1.0, p_gt + z_val * math.sqrt(var_gt))
+        coverage = 1.0 - f1 / total
+    else:
+        coverage = float("nan")
+        unseen_ub = float("nan")
     return {
         "n_observations": total,
         "n_minima": observed,
         "f1": f1,
         "f2": f2,
-        "coverage": (1.0 - f1 / total) if total else float("nan"),
+        "coverage": coverage,
+        "unseen_mass_ub": float(unseen_ub),
         "chao1": float(chao1),
+        "chao1_bc": float(chao1_bc),
     }
 
 
@@ -198,6 +238,11 @@ def analyse_runs(
     require_converged: bool = True,
     references: Sequence[Mapping[str, Any]] = (),
     recall_target: float = 0.95,
+    linkage: Literal["medoid", "complete", "single"] = "medoid",
+    clustering: Literal["fingerprint", "two_level"] = "fingerprint",
+    reference_substrate: Any = None,
+    include_substrate_shell: bool = False,
+    temperature: float = 300.0,
 ) -> dict[str, Any]:
     """Analyse the relaxation runs of one system.
 
@@ -213,17 +258,29 @@ def analyse_runs(
         references: Published configurations (see the module docstring).
         recall_target: Recall that defines the first-passage budget of an
             arm.
+        linkage: Basin clustering linkage (``"medoid"``, ``"complete"``, or
+            ``"single"``).
+        clustering: ``"fingerprint"`` (default distance fingerprint) or
+            ``"two_level"`` (local BLISS motifs + intra-motif fingerprints).
+        reference_substrate: Optional clean substrate for ``"two_level"``.
+        include_substrate_shell: Include substrate-shell distances in
+            fingerprints.
+        temperature: Temperature in K for Boltzmann-weighted recall.
 
     Returns:
-        dict[str, Any]: ``reference`` (the pooled minima and the coverage
-        estimates), ``runs`` (one row per run), ``arms`` (per arm: the recall
-        over the seeds at every rung and the first-passage budget) and
-        ``literature`` (per published configuration, the runs that
-        recovered it).
+        dict[str, Any]: ``reference``, ``runs``, ``arms``, and ``literature``.
 
     Raises:
-        ValueError: If no run holds a usable structure.
+        ValueError: If no run holds a usable structure or parameters are
+            invalid.
     """
+    if clustering not in ("fingerprint", "two_level"):
+        raise ValueError(
+            "clustering must be 'fingerprint' or 'two_level', "
+            f"got {clustering!r}."
+        )
+    if not np.isfinite(temperature) or float(temperature) <= 0.0:
+        raise ValueError(f"temperature must be positive, got {temperature!r}.")
     allowed = {str(value) for value in valid_labels}
     owner: list[str] = []
     pool: list[Atoms] = []
@@ -251,13 +308,40 @@ def analyse_runs(
 
     sizes = [int(atoms.info["n_substrate"]) for atoms in pool]
     energies = np.array([float(atoms.info[ENERGY_KEY]) for atoms in pool])
-    prints = np.array(
-        [
-            fingerprint(atoms, size, r_cut=r_cut, length=length)
-            for atoms, size in zip(pool, sizes)
-        ]
-    )
-    minimum = cluster_minima(prints, energies, tau_f=tau_f, tau_e=tau_e)
+    if clustering == "two_level":
+        if len(set(sizes)) != 1:
+            raise ValueError(
+                "clustering='two_level' requires a common n_substrate across "
+                f"pooled frames, got {sorted(set(sizes))}."
+            )
+        _, _, minimum = classify_motifs_and_basins(
+            pool,
+            energies,
+            sizes[0],
+            reference_substrate=reference_substrate,
+            tau_f=tau_f,
+            tau_e=tau_e,
+            r_cut=r_cut,
+            length=length,
+            include_substrate_shell=include_substrate_shell,
+            linkage=linkage,
+        )
+    else:
+        prints = np.array(
+            [
+                fingerprint(
+                    atoms,
+                    size,
+                    r_cut=r_cut,
+                    length=length,
+                    include_substrate_shell=include_substrate_shell,
+                )
+                for atoms, size in zip(pool, sizes)
+            ]
+        )
+        minimum = cluster_minima(
+            prints, energies, tau_f=tau_f, tau_e=tau_e, linkage=linkage
+        )
     n_minima = int(minimum.max()) + 1
     lowest = np.array(
         [energies[minimum == index].min() for index in range(n_minima)]
@@ -265,6 +349,13 @@ def analyse_runs(
     e_zero = float(lowest.min())
     in_window = np.flatnonzero(lowest - e_zero <= float(window))
     reference_ids = set(in_window.tolist())
+    beta = 1.0 / (float(kB) * float(temperature))
+    raw_weights = np.exp(-beta * (lowest[in_window] - e_zero))
+    total_weight = float(np.sum(raw_weights))
+    weight_by_id = {
+        int(idx): float(w) / total_weight
+        for idx, w in zip(in_window.tolist(), raw_weights.tolist(), strict=True)
+    }
     hits = Counter(
         int(value) for value in minimum if int(value) in reference_ids
     )
@@ -289,6 +380,7 @@ def analyse_runs(
         )
         best = float(energies[mine].min()) if mine.any() else None
         arm, tag, seed = split_run_name(name)
+        b_recall = sum(weight_by_id[bid] for bid in found)
         row: dict[str, Any] = {
             "run": name,
             "arm": arm,
@@ -302,6 +394,7 @@ def analyse_runs(
                 str(key): int(counts[key]) for key in sorted(counts)
             },
             "recall": len(found) / len(reference_ids),
+            "boltzmann_recall": float(b_recall),
             "e_lowest": best,
             "success": bool(
                 best is not None and best - e_zero <= SUCCESS_WINDOW
@@ -337,6 +430,10 @@ def analyse_runs(
             "valid_labels": sorted(allowed),
             "require_converged": bool(require_converged),
             "recall_target": float(recall_target),
+            "linkage": linkage,
+            "clustering": clustering,
+            "include_substrate_shell": bool(include_substrate_shell),
+            "temperature": float(temperature),
         },
         "reference": {
             "e_lowest": e_zero,
@@ -345,6 +442,7 @@ def analyse_runs(
                 {
                     "id": int(index),
                     "e_rel": float(lowest[index] - e_zero),
+                    "boltzmann_weight": weight_by_id[int(index)],
                     "n_hits": int(hits[int(index)]),
                 }
                 for index in in_window

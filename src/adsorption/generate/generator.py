@@ -103,6 +103,8 @@ class AdsorptionConfigurationGenerator(
         n_candidates: Total number of candidates.
     """
 
+    _supports_batch_coords: bool = True
+
     def __init__(
         self,
         substrate: Atoms,
@@ -131,6 +133,8 @@ class AdsorptionConfigurationGenerator(
         sampling: Sampling | None = None,
         site_index: int = 0,
         conformer: int = 0,
+        n_clean_substrate: int | None = None,
+        adsorbate_groups: Sequence[Sequence[int]] | None = None,
     ) -> None:
         """Build the site set, the rigid adsorbates and the component table.
 
@@ -175,6 +179,11 @@ class AdsorptionConfigurationGenerator(
                 arguments and the distance bounds.
             site_index: Provenance index of the single component.
             conformer: Provenance index of the single component.
+            n_clean_substrate: Optional clean-substrate atom count for
+                three-role sequential co-adsorption placements (defaults to
+                ``len(substrate)``).
+            adsorbate_groups: Optional existing adsorbate index groups within
+                ``substrate`` when placing additional co-adsorbates.
 
         Raises:
             TypeError: If the substrate or the adsorbate is invalid.
@@ -184,6 +193,21 @@ class AdsorptionConfigurationGenerator(
             raise TypeError(
                 f"substrate must be an ase.Atoms, got {type(substrate)}."
             )
+        if n_clean_substrate is not None:
+            n_clean_int = int(n_clean_substrate)
+            if not 0 < n_clean_int <= len(substrate):
+                raise ValueError(
+                    f"n_clean_substrate must be in (0, {len(substrate)}], "
+                    f"got {n_clean_substrate}."
+                )
+            self._n_clean_substrate: int | None = n_clean_int
+        else:
+            self._n_clean_substrate = None
+        self._pre_adsorbate_groups: tuple[tuple[int, ...], ...] | None = (
+            None
+            if adsorbate_groups is None
+            else tuple(tuple(int(i) for i in grp) for grp in adsorbate_groups)
+        )
         site_source, adsorbate_source = self._resolve_inputs(
             core,
             adsorbate,
@@ -269,6 +293,8 @@ class AdsorptionConfigurationGenerator(
         if cached is None:
             component = self._components[position]
             bound: BoundAdsorbate = component.adsorbate
+            n_sub = int(len(self.substrate))
+            n_ads = int(len(bound.rigid.atoms))
             cached = {
                 "kind": "adsorption",
                 "site": int(component.site_index),
@@ -281,11 +307,34 @@ class AdsorptionConfigurationGenerator(
                 ],
                 "conformer": int(component.conformer),
                 "conformer_label": bound.rigid.label,
-                "n_substrate": int(len(self.substrate)),
+                "n_substrate": n_sub,
                 "n_oa": int(component.n_oa),
                 "n_rot": int(component.n_rot),
                 "n_d": int(component.n_d),
             }
+            if (
+                self._n_clean_substrate is not None
+                or self._pre_adsorbate_groups is not None
+            ):
+                n_clean = (
+                    n_sub
+                    if self._n_clean_substrate is None
+                    else int(self._n_clean_substrate)
+                )
+                pre_groups = (
+                    self._pre_adsorbate_groups
+                    if self._pre_adsorbate_groups is not None
+                    else (
+                        (tuple(range(n_clean, n_sub)),)
+                        if n_clean < n_sub
+                        else ()
+                    )
+                )
+                new_group = tuple(range(n_sub, n_sub + n_ads))
+                cached["n_clean_substrate"] = n_clean
+                cached["adsorbate_groups"] = [
+                    list(grp) for grp in (*pre_groups, new_group)
+                ]
             self._static_templates[position] = cached
         return cached
 
@@ -508,6 +557,126 @@ class AdsorptionConfigurationGenerator(
         """Return the total number of candidates."""
         return int(self._total)
 
+    def _build_from_positions(
+        self,
+        position: int,
+        i: int,
+        j: int,
+        k: int,
+        index: int,
+        ads_positions: np.ndarray,
+        distance: float,
+        adaptive: Mapping[str, Any] | None = None,
+    ) -> Trial:
+        """Materialize one ``Trial`` from precomputed adsorbate coordinates."""
+        component = self._components[position]
+        bound: BoundAdsorbate = component.adsorbate
+        dir_indices = bound.direction_indices
+        assert dir_indices is not None
+        n_substrate = len(self.substrate)
+        structure = self._clone_with_adsorbate(
+            self._template(position), n_substrate, ads_positions
+        )
+        meta: dict[str, Any] = {
+            **self._static_meta(position),
+            "i": int(i),
+            "i_grid": int(dir_indices[i - 1]),
+            "j": int(j),
+            "k": int(k),
+            "distance": float(distance),
+        }
+        if adaptive:
+            meta.update(adaptive)
+        return Trial(
+            atoms=structure,
+            index=int(index),
+            n_total=self.n_candidates,
+            meta=meta,
+        )
+
+    def _batch_coordinates(
+        self,
+        position: int,
+        local_first: int,
+        local_last: int,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+        float | None,
+    ]:
+        """Compute adsorbate coordinates for a contiguous component slice.
+
+        Returns ``(ads_pos, i_arr, j_arr, k_arr, distances, d_lo_arr,
+        blocked_arr, d_hi)`` without constructing any :class:`ase.Atoms`
+        objects. ``ads_pos`` has shape ``(B, n_ads, 3)``.
+        """
+        component = self._components[position]
+        bound: BoundAdsorbate = component.adsorbate
+        count = int(local_last) - int(local_first) + 1
+        local_ids = np.arange(local_first - 1, local_last, dtype=np.int64)
+        n_rot = int(component.n_rot)
+        n_d = int(component.n_d)
+        block = n_rot * n_d
+        i_arr = (local_ids // block) + 1
+        rest = local_ids % block
+        j_arr = (rest // n_d) + 1
+        k_arr = (rest % n_d) + 1
+
+        directions = np.asarray(bound.directions[i_arr - 1], dtype=float)
+        center = np.asarray(component.site.center, dtype=float)
+
+        # Gather rotated body coordinates per unique orientation j in the slice.
+        uniq_j, inv_j = np.unique(j_arr, return_inverse=True)
+        rot_stack = np.stack(
+            [self._rotated_body(position, int(jv)) for jv in uniq_j.tolist()],
+            axis=0,
+        )
+        rotated_batch = rot_stack[inv_j]
+
+        d_lo_arr: np.ndarray | None = None
+        blocked_arr: np.ndarray | None = None
+        d_hi_val: float | None = None
+        if bound.adaptive:
+            distances = np.empty(count, dtype=float)
+            d_lo_arr = np.empty(count, dtype=float)
+            blocked_arr = np.empty(count, dtype=bool)
+            d_hi_val = float(bound.d_hi)  # type: ignore[arg-type]
+            for jv in uniq_j.tolist():
+                lows, high, blocked = self._adaptive_row(position, int(jv))
+                mask = j_arr == jv
+                sel_i = i_arr[mask] - 1
+                sel_k = k_arr[mask]
+                lo_v = lows[sel_i]
+                d_lo_arr[mask] = lo_v
+                blocked_arr[mask] = blocked[sel_i]
+                if n_d == 1:
+                    distances[mask] = lo_v
+                else:
+                    step = np.where(
+                        lo_v >= high, 0.0, (high - lo_v) / float(n_d - 1)
+                    )
+                    distances[mask] = lo_v + step * (sel_k - 1).astype(float)
+        else:
+            distances = np.asarray(bound.distances[k_arr - 1], dtype=float)
+
+        targets = center[None, :] + distances[:, None] * directions
+        ads_pos = targets[:, None, :] + rotated_batch
+        return (
+            ads_pos,
+            i_arr,
+            j_arr,
+            k_arr,
+            distances,
+            d_lo_arr,
+            blocked_arr,
+            d_hi_val,
+        )
+
     def _build(
         self,
         position: int,
@@ -542,25 +711,9 @@ class AdsorptionConfigurationGenerator(
         target = np.asarray(component.site.center, dtype=float) + (
             distance * direction
         )
-        n_substrate = len(self.substrate)
         rotated = self._rotated_body(position, j)
-        structure = self._clone_with_adsorbate(
-            self._template(position), n_substrate, target + rotated
-        )
-        meta: dict[str, Any] = {
-            **self._static_meta(position),
-            "i": int(i),
-            "i_grid": int(bound.direction_indices[i - 1]),
-            "j": int(j),
-            "k": int(k),
-            "distance": distance,
-            **adaptive,
-        }
-        return Trial(
-            atoms=structure,
-            index=int(index),
-            n_total=self.n_candidates,
-            meta=meta,
+        return self._build_from_positions(
+            position, i, j, k, index, target + rotated, distance, adaptive
         )
 
     def trial(self, kappa: int) -> Trial:

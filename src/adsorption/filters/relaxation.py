@@ -210,6 +210,7 @@ class EnergyFilter(AdsorptionConfigurationFilterABC):
         self.reject_on_unconverged = bool(reject_on_unconverged)
         self.calculator = calculator
         self._isolated_cache: dict[str, float] = {}
+        self._substrate_cache: dict[tuple[Any, ...], float] = {}
         self._adsorbate_cache: dict[tuple[int, bytes, float], float] = {}
         self._shared_reference: dict[bytes, float] = {}
 
@@ -299,7 +300,10 @@ class EnergyFilter(AdsorptionConfigurationFilterABC):
             np.asarray(atoms.cell.array, dtype=np.float64).tobytes(),
             np.asarray(atoms.pbc, dtype=np.uint8).tobytes(),
         )
-        cache = self.__dict__.setdefault("_substrate_cache", {})
+        cache = getattr(self, "_substrate_cache", None)
+        if cache is None:
+            cache = {}
+            self._substrate_cache = cache
         cached = cache.get(key)
         if cached is not None:
             return cached

@@ -20,14 +20,15 @@ the run, not of the geometry.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
 import numpy as np
 from ase import Atoms
 from ase.data import covalent_radii
-from ase.geometry import find_mic, get_distances
+
+from adsorption.geometry.mic import displacements_mic, is_periodic
 
 __all__ = ["LabelThresholds", "adsorbate_bonds", "label_structure"]
 
@@ -59,11 +60,26 @@ class LabelThresholds:
                 raise ValueError(f"{name} must be positive, got {value}.")
 
 
-def _cell(atoms: Atoms) -> tuple[Any, Any]:
+def _cell(atoms: Atoms) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Return the cell and the periodic mask, or ``(None, None)``."""
-    if not np.any(atoms.pbc):
+    cell = np.asarray(atoms.cell.array, dtype=float)
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    if not is_periodic(cell, pbc):
         return None, None
-    return atoms.cell, atoms.pbc
+    return cell, pbc
+
+
+def _pairwise_distances_mic(
+    left: np.ndarray,
+    right: np.ndarray,
+    cell: np.ndarray | None,
+    pbc: np.ndarray | None,
+) -> np.ndarray:
+    """Return ``(len(left), len(right))`` MIC Euclidean distance matrix."""
+    diff = right[None, :, :] - left[:, None, :]
+    if cell is not None and pbc is not None:
+        diff = displacements_mic(diff, cell, pbc)
+    return np.linalg.norm(diff, axis=-1)
 
 
 def adsorbate_bonds(
@@ -83,12 +99,12 @@ def adsorbate_bonds(
         frozenset[tuple[int, int]]: Pairs ``(a, b)`` with ``a < b``, indexed
         within the adsorbate.
     """
-    positions = atoms.positions[n_substrate:]
-    numbers = atoms.numbers[n_substrate:]
+    positions = np.asarray(atoms.positions[n_substrate:], dtype=float)
+    numbers = np.asarray(atoms.numbers[n_substrate:], dtype=int)
     if len(positions) < 2:
         return frozenset()
     cell, pbc = _cell(atoms)
-    _, distance = get_distances(positions, cell=cell, pbc=pbc)
+    distance = _pairwise_distances_mic(positions, positions, cell, pbc)
     radii = covalent_radii[numbers]
     limit = float(bond_scale) * (radii[:, None] + radii[None, :])
     first, second = np.nonzero(np.triu(distance <= limit, k=1))
@@ -100,14 +116,26 @@ def label_structure(
     relaxed: Atoms,
     n_substrate: int,
     thresholds: LabelThresholds | None = None,
+    *,
+    n_clean_substrate: int | None = None,
+    adsorbate_groups: Sequence[Sequence[int]] | None = None,
 ) -> Mapping[str, Any]:
     """Classify one relaxed structure against its starting point.
+
+    Supports both the classic two-role layout (``[:n_substrate]`` substrate,
+    ``[n_substrate:]`` adsorbate) and the three-role co-adsorption layout
+    (``[:n_clean_substrate]`` clean substrate, plus ``adsorbate_groups``).
 
     Args:
         initial: The structure the relaxation started from.
         relaxed: The relaxed structure, same atom order.
-        n_substrate: Number of substrate atoms.
+        n_substrate: Number of leading substrate atoms (the rigid/host block
+            for placement).
         thresholds: The classification thresholds.
+        n_clean_substrate: Optional clean-substrate atom count for
+            co-adsorption structures (defaults to ``n_substrate``).
+        adsorbate_groups: Optional explicit atom-index groups for multiple
+            co-adsorbed molecules.
 
     Returns:
         Mapping[str, Any]: ``label`` and the measured quantities
@@ -127,24 +155,82 @@ def label_structure(
             f"n_substrate must be in (0, {len(relaxed)}), got {n_substrate}."
         )
     n_substrate = int(n_substrate)
-    before = adsorbate_bonds(initial, n_substrate, bond_scale=limits.bond_scale)
-    after = adsorbate_bonds(relaxed, n_substrate, bond_scale=limits.bond_scale)
-    broken, formed = len(before - after), len(after - before)
+    clean_n = (
+        n_substrate if n_clean_substrate is None else int(n_clean_substrate)
+    )
+    if not 0 < clean_n <= n_substrate:
+        raise ValueError(
+            f"n_clean_substrate must be in (0, {n_substrate}], got {clean_n}."
+        )
 
     cell, pbc = _cell(relaxed)
-    _, distance = get_distances(
-        relaxed.positions[n_substrate:],
-        relaxed.positions[:n_substrate],
-        cell=cell,
-        pbc=pbc,
-    )
     radii = covalent_radii[relaxed.numbers]
-    reach = radii[n_substrate:, None] + radii[None, :n_substrate]
-    contact = float((distance / reach).min())
 
-    shift = relaxed.positions[:n_substrate] - initial.positions[:n_substrate]
-    if cell is not None:
-        shift, _ = find_mic(shift, cell, pbc)
+    if adsorbate_groups is not None and len(adsorbate_groups) > 0:
+        broken = 0
+        formed = 0
+        cell_i, pbc_i = _cell(initial)
+        group_contacts: list[float] = []
+        sub_pos = np.asarray(relaxed.positions[:clean_n], dtype=float)
+        sub_rad = radii[:clean_n]
+        for grp in adsorbate_groups:
+            g_idx = np.asarray(grp, dtype=int)
+            if g_idx.size >= 2:
+                d_before = _pairwise_distances_mic(
+                    np.asarray(initial.positions[g_idx], dtype=float),
+                    np.asarray(initial.positions[g_idx], dtype=float),
+                    cell_i,
+                    pbc_i,
+                )
+                d_after = _pairwise_distances_mic(
+                    np.asarray(relaxed.positions[g_idx], dtype=float),
+                    np.asarray(relaxed.positions[g_idx], dtype=float),
+                    cell,
+                    pbc,
+                )
+                g_rad = radii[g_idx]
+                lim = float(limits.bond_scale) * (
+                    g_rad[:, None] + g_rad[None, :]
+                )
+                b_before = set(
+                    zip(*np.nonzero(np.triu(d_before <= lim, k=1)))
+                )
+                b_after = set(zip(*np.nonzero(np.triu(d_after <= lim, k=1))))
+                broken += len(b_before - b_after)
+                formed += len(b_after - b_before)
+            if g_idx.size > 0:
+                d_cs = _pairwise_distances_mic(
+                    np.asarray(relaxed.positions[g_idx], dtype=float),
+                    sub_pos,
+                    cell,
+                    pbc,
+                )
+                reach = radii[g_idx, None] + sub_rad[None, :]
+                group_contacts.append(float((d_cs / reach).min()))
+        contact = max(group_contacts) if group_contacts else float("inf")
+    else:
+        before = adsorbate_bonds(
+            initial, n_substrate, bond_scale=limits.bond_scale
+        )
+        after = adsorbate_bonds(
+            relaxed, n_substrate, bond_scale=limits.bond_scale
+        )
+        broken, formed = len(before - after), len(after - before)
+        distance = _pairwise_distances_mic(
+            np.asarray(relaxed.positions[n_substrate:], dtype=float),
+            np.asarray(relaxed.positions[:n_substrate], dtype=float),
+            cell,
+            pbc,
+        )
+        reach = radii[n_substrate:, None] + radii[None, :n_substrate]
+        contact = float((distance / reach).min())
+
+    shift = (
+        np.asarray(relaxed.positions[:clean_n], dtype=float)
+        - np.asarray(initial.positions[:clean_n], dtype=float)
+    )
+    if cell is not None and pbc is not None:
+        shift = displacements_mic(shift, cell, pbc)
     largest = float(np.linalg.norm(shift, axis=1).max())
 
     if contact > limits.desorb_scale:

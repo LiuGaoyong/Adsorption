@@ -119,11 +119,11 @@ def shortest_arc_quaternion(u: np.ndarray, v: np.ndarray) -> np.ndarray:
     Returns:
         np.ndarray: The unit quaternion ``(w, x, y, z)`` with ``R(u) = v``.
     """
-    rotation, _ = Rotation.align_vectors(
+    aligned = Rotation.align_vectors(
         np.asarray([v], dtype=float),
         np.asarray([u], dtype=float),
     )
-    return quaternion_from_scipy(rotation)
+    return quaternion_from_scipy(aligned[0])
 
 
 def apply_quaternion(

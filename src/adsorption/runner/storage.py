@@ -405,8 +405,8 @@ def _write_xyz(
     order: list[tuple[int, int]] = []
     already_ordered = True
     last_index: int | None = None
-    with connect(str(database), use_lock_file=False) as source:
-        for row in source.select(columns=["id", "key_value_pairs"]):
+    with connect(str(database), use_lock_file=False) as source:  # type: ignore[attr-defined]
+        for row in source.select(columns=["id", "key_value_pairs"]):  # type: ignore[arg-type]
             idx = int(row.key_value_pairs.get("index", 0))
             if last_index is not None and idx < last_index:
                 already_ordered = False

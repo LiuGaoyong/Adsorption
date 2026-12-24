@@ -9,6 +9,8 @@ semantics.
 
 from __future__ import annotations
 
+from typing import Literal, overload
+
 import numpy as np
 from arrayff.neighbors import (
     MICKDTree,
@@ -156,8 +158,8 @@ class PeriodicImageTree:
             self._tree = MICKDTree(
                 points, cell=self.cell, pbc=self.axes, cutoff=self.cutoff
             )
-        self.owner = np.asarray(self._tree._orig, dtype=int)
-        self.tree = self._tree._tree
+        self.owner = np.asarray(self._tree.image_owners, dtype=int)
+        self.tree = self._tree.kdtree
 
     def wrap(self, positions: np.ndarray) -> np.ndarray:
         """Wrap positions into the cell along the periodic axes."""
@@ -168,6 +170,44 @@ class PeriodicImageTree:
         return wrap_positions_periodic(
             points, self.cell, self.inverse, self.axes
         )
+
+    def has_any_within(
+        self,
+        points: np.ndarray,
+        cutoff: float | np.ndarray,
+        *,
+        wrapped: bool = False,
+    ) -> bool:
+        """Return whether any query point lies within ``cutoff``."""
+        return bool(self._tree.has_any_within(points, cutoff, wrapped=wrapped))
+
+    def query_nearest(
+        self,
+        points: np.ndarray,
+        *,
+        k: int = 1,
+        wrapped: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(distances, owner_indices)`` of the ``k`` nearest images."""
+        return self._tree.query_nearest(points, k=k, wrapped=wrapped)
+
+    @overload
+    def query_raw(
+        self,
+        adsorbate: np.ndarray,
+        *,
+        return_vectors: Literal[False] = False,
+        wrapped: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+
+    @overload
+    def query_raw(
+        self,
+        adsorbate: np.ndarray,
+        *,
+        return_vectors: Literal[True],
+        wrapped: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]: ...
 
     def query_raw(
         self,

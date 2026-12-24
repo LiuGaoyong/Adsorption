@@ -210,6 +210,38 @@ class Trial:
         """
         return len(self.atoms) - self.natoms_substrate
 
+    @cached_property
+    def n_clean_substrate(self) -> int:
+        """Return the clean-substrate atom count (three-role model).
+
+        Defaults to :attr:`natoms_substrate` for single-adsorbate placements
+        and equals the bare slab size for sequential co-adsorption trials.
+        """
+        value = self.meta.get("n_clean_substrate")
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+            n_clean = int(value)
+            if 0 < n_clean <= self.natoms_substrate:
+                return n_clean
+        return self.natoms_substrate
+
+    @cached_property
+    def adsorbate_groups(self) -> tuple[tuple[int, ...], ...]:
+        """Return global atom-index tuples for each adsorbate molecule.
+
+        For a single-adsorbate trial returns ``((n_substrate, ..., N-1), )``.
+        For a co-adsorption trial returns the pre-adsorbed groups followed by
+        the newly placed adsorbate group.
+        """
+        raw = self.meta.get("adsorbate_groups")
+        if raw is not None:
+            return tuple(tuple(int(i) for i in grp) for grp in raw)
+        n_sub = self.natoms_substrate
+        n_clean = self.n_clean_substrate
+        new_grp = tuple(range(n_sub, len(self.atoms)))
+        if n_clean < n_sub:
+            return (tuple(range(n_clean, n_sub)), new_grp)
+        return (new_grp,)
+
     def get_canonical_key(
         self,
         cutoff: float = 5.0,

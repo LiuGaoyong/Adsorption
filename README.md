@@ -29,6 +29,9 @@ different machines (see [Relaxation](#relaxation-with-a-machine-learned-potentia
 
 ```bash
 pip install adsorption
+pip install 'adsorption[ray]'       # optional Ray backend
+pip install 'adsorption[dask-mpi]'  # optional Dask-MPI multi-node Slurm HPC backend
+pip install 'adsorption[mpi]'       # optional mpi4py SPMD multi-node backend
 ```
 
 Or with pixi:
@@ -37,9 +40,31 @@ Or with pixi:
 pixi install
 ```
 
-Requires Python 3.12–3.13, ASE, NumPy, SciPy, RDKit, Hydra,
-[ArrayFF](https://github.com/LiuGaoyong/ArrayFF) (`>=0.2`), and
-[GraphAtoms](https://github.com/LiuGaoyong/GraphAtoms) (`>=4.1.0`).
+Requires Python 3.12–3.13, ASE, NumPy, SciPy, RDKit, Hydra, and the two
+independent foundation packages
+[ArrayFF](https://github.com/LiuGaoyong/ArrayFF) (`>=0.4.1`, potentials,
+MIC neighbors, batched optimization, and HPC parallelism) and
+[GraphAtoms](https://github.com/LiuGaoyong/GraphAtoms) (`>=4.2.0`, chemical
+graphs, local adsorption keys, and persistence).
+
+### Key capabilities (`0.4.0`)
+
+- **Progressive sampling ladder (`Sampling.from_ladder("L1".."L5")`)**:
+  five standardized coverage tiers ranging from rapid screening (`L1`) to dense
+  benchmark enumeration (`L5`).
+- **Hybridization-aware rotamer ensembles (`RotamerEnsemble`)**:
+  RDKit dihedral conformer enumeration (`dihedrals="auto"`, intramolecular clash
+  screening) for flexible adsorbates.
+- **Zero-`Atoms` batch geometric & strain screening**:
+  vectorized `GeometryFilter.evaluate_batch` (eliminating per-trial ASE `Atoms`
+  allocations) and `AdsorbateStrainFilter` backed by `ArrayFF` `PowerRepulsion`
+  / `Mie` potentials and `BatchedLBFGS` / `BatchedBFGS` rigid-substrate
+  pre-relaxation.
+- **Sequential multi-adsorbate / co-adsorption**:
+  `GraphAtomsSites(exclude_adsorbate_atoms=True)` (distinguishing symmetry-broken
+  sites induced by pre-existing co-adsorbates), `SequentialCoadsorptionGenerator`,
+  and `substrate_topology="binding"|"shell"` + `distance_mode="edge"` local BLISS
+  deduplication.
 
 ## Quick start
 
@@ -104,17 +129,20 @@ a flat list is one core set; a list of lists declares several sites; a mapping c
 adsorption enumeration), an adsorbate source (the rotatable-bond detection
 selects an ETKDG ensemble, otherwise the single adsorbate), and the sampling
 protocol. Candidate intervals are evaluated in parallel with `joblib` (default
-backend `loky`) or, when the optional `ray` package is installed, by Ray
-filter actors behind a `ray.util.ActorPool`. The engine defaults to `auto`:
-Ray when it can be imported, joblib otherwise; a single-job run stays in
-the calling process. Install the optional backend
-with `pip install 'adsorption[ray]'` (or `uv sync --extra ray`) and force one
-engine with `parallel.engine=joblib` / `parallel.engine=ray`. With Ray,
-`parallel.n_jobs` is the actor count and `parallel.threads_per_worker` is the
-CPU reservation and thread budget of each actor. Each actor owns a private
-copy of the filter chain and consumes the `Trial` objects yielded by the
-generator; `records.jsonl` stays in candidate-index order regardless of the
-engine.
+backend `loky`), `multiprocessing` (`arrayff.parallel.LocalWorkerPool`),
+optional `ray`, or multi-node Slurm HPC backends `dask`, `dask-mpi`, and
+`mpi` (`MPISession`). The engine defaults to `auto`: Ray when available,
+otherwise joblib; a single-job run stays in the calling process. Install
+optional distributed extras with `pip install 'adsorption[ray]'`,
+`'adsorption[dask-mpi]'`, or `'adsorption[mpi]'`, and select one with
+`parallel.engine=joblib|multiprocessing|ray|dask|dask-mpi|mpi` (plus
+`parallel.cluster_address`, `parallel.scheduler_file`, or `parallel.interface`
+for Dask). With persistent worker pools, `parallel.n_jobs` sets the worker
+count (`-1` auto-sizes to the cluster under `dask-mpi`/`mpi`) and
+`parallel.threads_per_worker` sets the BLAS/Torch thread budget of each worker.
+Each worker owns a private copy of the filter chain and consumes `Trial`
+intervals generated locally; `records.jsonl` stays in candidate-index order
+regardless of the engine.
 `records.jsonl` holds one JSON line per candidate (by default only the
 accepted ones, see `storage.records`), `accepted.db` is an ASE database with
 one row per accepted structure (by default only the adsorbate atoms plus the
@@ -146,10 +174,13 @@ is split with `--start/--stop` and resumes from `relax.jsonl`.
 minimum of the universal Lennard-Jones model, with the substrate fixed and
 the adsorbate rigid, and starts the potential from there; the record then
 also holds `lj_energy`, `lj_steps`, `lj_converged` and `lj_shift`.
-Frames are relaxed in the calling process, by joblib workers, or by Ray
-actors behind a `ray.util.ActorPool` (`--engine ray`): `--n-jobs` is the
-actor count and `--cpus-per-actor` the CPUs each actor reserves, which is
-also its Torch thread budget; `--ray-address` joins a running cluster.
+Frames are relaxed in the calling process, by `joblib` / `multiprocessing`
+workers, by Ray actors (`--engine ray`), or across multiple Slurm HPC nodes
+via `--engine dask`, `--engine dask-mpi`, or `--engine mpi`: `--n-jobs` is the
+worker count (`-1` auto-sizes to all MPI/Dask-MPI ranks), `--cpus-per-actor`
+is each worker's CPU/Torch thread budget, `--cluster-address` /
+`--scheduler-file` / `--interface` configure distributed Dask/Dask-MPI
+clusters, and `--ray-address` joins a running Ray cluster.
 `adsorption-relax recall` (the code is in `adsorption.analysis`) pools one or more runs, groups the relaxed
 structures into minima with a tolerance-based distance fingerprint, and
 reports the basin recall of every run and which published configurations
@@ -285,6 +316,53 @@ Practical engine and tuning guidelines:
   screening and tune `--cpus-per-actor` (typically 2–4 for CPU MLIPs, or
   `--gpus-per-actor` on GPU nodes) for `adsorption-relax`.
 
+### Multi-Node Slurm HPC Execution & Scaling
+
+Measured on dual-socket 128-core NUMA Slurm HPC nodes (`Cu(111) 4×4×4 + CO`,
+2,304 screening trials with 20-step rigid-slab LJ optimization, and 256-frame
+EMT relaxation; 100% bit-for-bit record checksum and energy-sum parity across
+all engines, `OMP/OPENBLAS_NUM_THREADS=1`):
+
+| Engine & Topology | Screening Wall Time (Speedup vs Serial) | Relaxation Wall Time (Speedup vs Serial) | Throughput (Relax) |
+| --- | ---: | ---: | ---: |
+| `serial` (1 core) | 20.49 s (1.0×) | 72.13 s (1.0×) | 3.5 frames/s |
+| `joblib` (1n, 32w) | 3.55 s (5.8×) | 4.57 s (15.8×) | 56.0 frames/s |
+| `multiprocessing` (1n, 32w / 60w, two-phase boot) | 4.41 s (4.6×) / 5.83 s (3.5×) | 4.66 s (15.5×) / 4.86 s (14.8×) | 54.9 / 52.7 frames/s |
+| `dask-mpi` (1n, 64r = 62w) | 5.35 s (3.8×) | 3.32 s (21.8×) | 77.2 frames/s |
+| `dask-mpi` (2n, 128r = 126w) | 20.66 s (1.0×) | 2.73 s (26.4×) | 93.8 frames/s |
+| `dask-mpi` (4n, 128r = 126w) | 11.22 s (1.8×) | 2.76 s (26.1×) | 92.7 frames/s |
+| `mpi` (1n, 64r = 63w) | 2.18 s (9.4×) | 2.33 s (31.0×) | 110.1 frames/s |
+| `mpi` (2n, 128r = 127w) | **2.03 s (10.1×)** | **1.61 s (44.9×)** | **159.3 frames/s** |
+| `mpi` (4n, 128r = 127w) | 6.60 s (3.1×) | 1.71 s (42.2×) | 149.8 frames/s |
+
+Multi-node tuning takeaways:
+
+- **Prefer `mpi` for static multi-node screening and batch relaxation:**
+  `MPISession` broadcasts the generator/settings once via `comm.bcast` and
+  avoids scheduler hops, delivering the lowest latency (`1.61 s` for 256 EMT
+  relaxations across 2 nodes, **44.9×** over serial).
+- **Use `dask-mpi` for heterogeneous/straggler-heavy MLIP relaxations or
+  external scheduler workflows:** pass `--interface <high-speed-iface>` (IPoIB
+  or RoCE — never management Ethernet) and `--n-jobs -1` so Rank 0 runs the
+  scheduler, Rank 1 runs the single-writer driver (`bootstrap_dask_mpi()`), and
+  Ranks `2..N-1` run workers with `max_inflight_per_worker=2` pipelining.
+- **Avoid over-partitioning small campaigns across too many nodes:** for short
+  20 s serial screening runs, 1–2 nodes saturate the work while 4-node MPI
+  startup/dispatch overhead begins to outweigh compute; multi-node scaling pays
+  off most on large candidate budgets (`>= 10^4` trials) and MLIP relaxations.
+
+```bash
+# Generic Slurm HPC multi-node launch (MPI or Dask-MPI)
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+
+mpirun -np "$SLURM_NTASKS" adsorption-run \
+    parallel.engine=mpi parallel.n_jobs=-1 parallel.threads_per_worker=1
+
+mpirun -np "$SLURM_NTASKS" adsorption-relax run runs/demo/accepted.xyz \
+    --out runs/demo/relaxed --engine dask-mpi --n-jobs -1 \
+    --cpus-per-actor 1 --interface <iface>
+```
+
 ## Package layout
 
 ```text
@@ -377,11 +455,11 @@ relaxations are left to `relax.sbatch` in each case folder.
 
 ## Version Compatibility
 
-`Adsorption` depends on [`graphatoms`](https://pypi.org/project/graphatoms/#history) and [`arrayff`](https://pypi.org/project/arrayff/#history). Verified [PyPI](https://pypi.org/project/adsorption/#history) version combinations:
+`Adsorption` builds directly on two independent foundation libraries: [`graphatoms`](https://pypi.org/project/graphatoms/#history) (chemical graphs and persistence, which automatically reuses `Adsorption`'s installed `arrayff>=0.4.0` when present) and [`arrayff`](https://pypi.org/project/arrayff/#history) (force fields, MIC neighbors, optimization, and HPC parallelism). Verified [PyPI](https://pypi.org/project/adsorption/#history) version combinations:
 
 | [`adsorption`](https://pypi.org/project/adsorption/#history) | Python | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
 | --- | --- | --- | --- | --- |
-| `>0.3.3` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>4.1.0` (`HEAD`) | `>0.3.0` (`HEAD`) | Delegates parallel/MIC/optimization to `arrayff`; consolidates site finders & pose generation |
+| `>0.3.3` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>4.1.0` (`HEAD`) | `>=0.4.0` | Delegates parallel/MIC/optimization directly to `arrayff>=0.4.0` alongside standalone `graphatoms`; consolidates site finders & pose generation |
 | `0.3.3` (Latest PyPI) | `3.12 - 3.13` | `4.1.0` | `0.2.0 - 0.3.0` | Rigid-substrate BLISS & local BLISS deduplication (`graphatoms>=4.1.0`) |
 | `0.3.2` | `3.12 - 3.13` | `4.0.0` | `0.2.0 - 0.3.0` | Adapted to `graphatoms 4.0` and `arrayff>=0.2` |
 | `0.3.1` | `3.12 - 3.13` | `3.1.0 - 3.1.1` | `0.0.2 - 0.1.0` | Adds `d_mode="adaptive"`; incompatible with `graphatoms>=4.0` |

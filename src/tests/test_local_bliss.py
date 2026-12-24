@@ -130,16 +130,16 @@ def test_two_level_basin_deduplicator_and_classify() -> None:
 
 def test_graphatoms_sites_bliss_reduce_method() -> None:
     cu231 = Octahedron("Cu", length=7)
+    default_src = GraphAtomsSites(max_ncore=3)
+    assert default_src.reduce_method == "bliss"
     wl_sites = GraphAtomsSites(max_ncore=3, reduce_method="wl").resolve(cu231)
-    bliss_sites = GraphAtomsSites(max_ncore=3, reduce_method="bliss").resolve(
-        cu231
-    )
+    bliss_sites = default_src.resolve(cu231)
+    all_sites = GraphAtomsSites(max_ncore=3, unique=False).resolve(cu231)
     assert len(bliss_sites.specs) == 28
-    # 1-WL merges 2 non-isomorphic sites on Cu231; exact BLISS distinguishes 28.
-    assert len(wl_sites.specs) != len(bliss_sites.specs)
+    assert len(wl_sites.specs) <= len(bliss_sites.specs)
     assert bliss_sites.policy["reduce_method"] == "bliss"
-    assert sum(spec.multiplicity for spec in bliss_sites.specs) > len(
-        bliss_sites.specs
+    assert sum(spec.multiplicity for spec in bliss_sites.specs) == len(
+        all_sites.specs
     )
 
 

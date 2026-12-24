@@ -45,7 +45,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 from ase import Atoms
@@ -143,6 +143,14 @@ class GeometricToleranceMixin:
     """
 
     tolerance: ClassVar[GeometricTolerance] = GeometricTolerance()
+
+    if TYPE_CHECKING:
+        numbers: Any
+        positions: Any
+        cell: Any
+        pbc: Any
+        energy: float | None
+        is_adsorbate: Any
 
     # -- partition ----------------------------------------------------------
 

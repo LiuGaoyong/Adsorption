@@ -1,40 +1,46 @@
-"""Serial, joblib and Ray evaluation of a candidate interval.
+"""Unified parallel evaluation of a candidate interval via ``arrayff.parallel``.
+
+All persistent pool backends (``multiprocessing``, ``ray``, ``dask``,
+``dask-mpi``, and ``mpi``) stream interval tiles through one bounded-memory
+``WorkerPoolProtocol`` + :func:`arrayff.parallel.iter_ordered_pool` pipeline,
+while ``joblib`` streams through :func:`arrayff.parallel.iter_ordered_joblib`.
+Local multiprocessing pools broadcast large substrates via zero-copy
+:class:`arrayff.parallel.SharedArrayBundle` without writing any temporary
+``.pkl`` files to disk.
 
 Engine selection (:func:`adsorption.runner._run._resolve_engine`) stays in
 :mod:`adsorption.runner._run`; the helpers shared with the relaxation module
-live in :mod:`adsorption._engines`. Split out of
-:mod:`adsorption.runner._run`, which re-exports every name.
+live in :mod:`adsorption._engines`.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import math
-import pickle
 import shutil
-import tempfile
-import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import arrayff.parallel as aff_parallel
 import numpy as np
-from arrayff.parallel.streaming import ReorderBuffer
 from ase import Atoms
 from ase.db import connect
-from joblib import Parallel, cpu_count, delayed
 
 from adsorption._engines import (
     DEFAULT_THREAD_ENV,
+    detect_available_cpus,
     limit_threads,
     start_ray,
 )
 from adsorption.base import FilterStage, Trial
 from adsorption.base.pipeline import (
     AdsorptionConfigurationPipeline,
+    Record,
     evaluate_trial,
 )
 from adsorption.dedup import BASIN_FINGERPRINT_META_KEY
@@ -51,6 +57,9 @@ from adsorption.runner.storage import (
 # The logger keeps the name of the original module, so log filters and
 # handlers configured for ``adsorption.runner._run`` keep working.
 _LOG = logging.getLogger("adsorption.runner._run")
+
+_SHM_SUBSTRATE_THRESHOLD = 32
+"""Minimum substrate atom count before attaching POSIX SharedArrayBundle."""
 
 
 def _split(start: int, stop: int, n_chunks: int) -> list[tuple[int, int]]:
@@ -75,14 +84,14 @@ def _plan_ranges(
     workers: int,
     chunk_factor: int,
     filters: Sequence[FilterStage],
+    *,
+    offsets: Sequence[int] | None = None,
 ) -> list[tuple[int, int]]:
-    """Partition ``[first, last]`` into dynamically load-balanced intervals.
+    """Partition ``[first, last]`` into component-affinity load-balanced tiles.
 
-    Candidate spaces with ``hemisphere=False`` are heavily skewed (bottom-
-    hemisphere directions fail geometry screening immediately while top-
-    hemisphere directions pass into deduplication and energetics). Adaptive
-    finer tiling keeps all workers saturated behind slow tiles while keeping
-    small runs coarse enough to avoid scheduler overhead.
+    When component offsets are provided, chunk boundaries respect component
+    transitions so each tile stays within one ``(conformer, site)`` component,
+    maximizing per-worker orientation and image-tree cache hits.
     """
     total = int(last) - int(first) + 1
     if workers <= 1 or total <= 1:
@@ -91,20 +100,45 @@ def _plan_ranges(
     target_size = 32 if _has_relaxation(filters) else 256
     adaptive = int(math.ceil(total / target_size))
     cap = max(base, int(workers) * 64)
-    chunk_count = min(total, max(base, min(adaptive, cap)))
-    return _split(first, last, chunk_count)
+    desired_chunks = min(total, max(base, min(adaptive, cap)))
+
+    if offsets is not None and len(offsets) > 1:
+        # Build one-based component spans intersecting [first, last].
+        spans: list[tuple[int, int]] = []
+        n_comp = len(offsets)
+        for idx in range(n_comp):
+            c_start = int(offsets[idx]) + 1
+            c_stop = (
+                int(offsets[idx + 1])
+                if idx + 1 < n_comp
+                else int(last)
+            )
+            lo = max(int(first), c_start)
+            hi = min(int(last), c_stop)
+            if lo <= hi:
+                spans.append((lo, hi))
+        if len(spans) > 1:
+            ranges: list[tuple[int, int]] = []
+            for lo, hi in spans:
+                span_len = hi - lo + 1
+                sub_chunks = max(
+                    1,
+                    int(round(desired_chunks * (span_len / float(total)))),
+                )
+                ranges.extend(_split(lo, hi, sub_chunks))
+            return ranges
+
+    return _split(first, last, desired_chunks)
 
 
 def _workers(n_jobs: int) -> int:
     """Return the effective worker count for chunk sizing."""
     if n_jobs < 0:
-        return max(1, cpu_count() + 1 + n_jobs)
+        return max(1, int(detect_available_cpus()) + 1 + n_jobs)
     return max(1, n_jobs)
 
 
 _THREAD_ENV = DEFAULT_THREAD_ENV
-
-_WORKER_GEN_STATE: tuple[str, Any] | None = None
 
 
 def _init_worker(threads: int) -> None:
@@ -112,18 +146,16 @@ def _init_worker(threads: int) -> None:
     limit_threads(threads, _THREAD_ENV)
 
 
-def _load_worker_generator(run_id: str, path: str) -> Any:
-    """Load and cache the campaign generator once per ``run_id`` in a worker."""
-    global _WORKER_GEN_STATE  # noqa: PLW0603 - per-worker process cache
-    if _WORKER_GEN_STATE is not None and _WORKER_GEN_STATE[0] == run_id:
-        return _WORKER_GEN_STATE[1]
-    with open(path, "rb") as stream:
-        generator = pickle.load(stream)  # noqa: S301 - internal campaign file
-    _WORKER_GEN_STATE = (run_id, generator)
-    return generator
-
-
-_PARALLEL_ENGINES = ("auto", "joblib", "ray")
+_PARALLEL_ENGINES = (
+    "auto",
+    "serial",
+    "multiprocessing",
+    "joblib",
+    "ray",
+    "dask",
+    "dask-mpi",
+    "mpi",
+)
 
 _REORDER_FACTOR = 8
 """Reorder-buffer capacity of parallel engines, in worker-count multiples."""
@@ -151,9 +183,7 @@ class _StoredRow:
     tuple for adsorbate-only rows or a full :class:`ase.Atoms`.
     """
 
-    payload: (
-        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | Atoms
-    )
+    payload: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | Atoms
     data: dict[str, Any]
 
 
@@ -180,10 +210,9 @@ def _evaluate_interval(
 ) -> _IntervalBatch:
     """Evaluate one index interval into compact payloads and stored rows.
 
-    Only records that reach a sidecar or participate in the driver-side
-    global deduplication carry their payload; accepted structures under the
-    default adsorbate-only policy are sliced into raw NumPy arrays inside
-    the worker without copying or pickling the shared substrate.
+    Uses :meth:`AdsorptionConfigurationPipeline.run_screened` so trials
+    rejected by the leading geometric screen never allocate :class:`ase.Atoms`
+    when ``storage.records`` does not record rejected trials.
     """
     pipeline = AdsorptionConfigurationPipeline(generator, filters)
     total = 0
@@ -192,18 +221,28 @@ def _evaluate_interval(
     payloads: list[dict[str, Any]] = []
     rows: list[_StoredRow] = []
     include_accepted = keep_accepted or storage.wants(None)
-    for record in pipeline.run(start, stop):
+    lead_name = type(filters[0]).__name__ if filters else None
+    materialize_rejected = (
+        True if lead_name is None else storage.wants(lead_name)
+    )
+    for item in pipeline.run_screened(
+        start, stop, materialize_rejected=materialize_rejected
+    ):
         total += 1
-        first_failed = record.first_failed
+        if isinstance(item, str):
+            failures[item] += 1
+            continue
+        assert isinstance(item, Record)
+        first_failed = item.first_failed
         if first_failed is not None:
             failures[first_failed] += 1
             if storage.wants(first_failed):
-                payloads.append(_record_payload(record, filters))
+                payloads.append(_record_payload(item, filters))
             continue
         accepted += 1
         if include_accepted:
-            payloads.append(_record_payload(record, filters))
-        compact = _compact_row(record, storage)
+            payloads.append(_record_payload(item, filters))
+        compact = _compact_row(item, storage)
         if compact is not None:
             stored_payload, data = compact
             rows.append(_StoredRow(stored_payload, data))
@@ -215,22 +254,6 @@ def _evaluate_interval(
         first_failed=dict(failures),
         payloads=payloads,
         rows=rows,
-    )
-
-
-def _run_interval_worker(
-    run_id: str,
-    generator_path: str,
-    filters: Sequence[FilterStage],
-    start: int,
-    stop: int,
-    storage: _Storage,
-    keep_accepted: bool = False,
-) -> _IntervalBatch:
-    """Evaluate one interval in a joblib worker with a cached generator."""
-    generator = _load_worker_generator(run_id, generator_path)
-    return _evaluate_interval(
-        generator, filters, start, stop, storage, keep_accepted
     )
 
 
@@ -275,17 +298,56 @@ def _consume_batch(
         )
 
 
-class _FilterActor:
-    """Process-B actor: evaluate trials with a private filter chain.
+def _stream_into_sidecars(
+    batches: Iterable[_IntervalBatch],
+    *,
+    records_path: Path,
+    accepted_path: Path,
+    storage: _Storage,
+    dedup: _GlobalDedup | None,
+) -> dict[str, Any]:
+    """Write ordered interval batches to the JSONL and SQLite sidecars."""
+    records_path.unlink(missing_ok=True)
+    accepted_path.unlink(missing_ok=True)
+    totals: dict[str, Any] = {
+        "total": 0,
+        "accepted": 0,
+        "first_failed": Counter(),
+        "n_duplicates_global": 0,
+    }
+    records_stream = (
+        None
+        if storage.records == "none"
+        else _open_text(records_path, storage.compression)
+    )
+    try:
+        db: Any = connect(str(accepted_path), use_lock_file=False)
+        with db as database:
+            for batch in batches:
+                _consume_batch(
+                    batch,
+                    storage=storage,
+                    records_stream=records_stream,
+                    database=database,
+                    dedup=dedup,
+                    totals=totals,
+                )
+    finally:
+        if records_stream is not None:
+            records_stream.close()
+    return {
+        "total": totals["total"],
+        "accepted": totals["accepted"],
+        "first_failed": dict(totals["first_failed"]),
+        "n_duplicates_global": int(totals["n_duplicates_global"]),
+    }
 
-    The actor owns its own copy of the filters and generator, so a
-    stateful filter such as the energetic tier never shares its caches
-    between workers. It receives the
-    :class:`~adsorption.base.Trial` objects generated by process A and
-    evaluates either one trial (:meth:`evaluate`) or a whole candidate
-    interval (:meth:`evaluate_interval`). Ray turns this class into a
-    remote actor; the class itself is a plain object so it can be tested
-    without Ray.
+
+class _FilterActor:
+    """Process-B worker: evaluate trials or intervals with private filters.
+
+    The actor owns its own copy of the filters and generator, so a stateful
+    filter such as the energetic tier never shares its caches between workers.
     """
 
     def __init__(
@@ -329,7 +391,7 @@ class _FilterActor:
         storage: _Storage,
         keep_accepted: bool = False,
     ) -> _IntervalBatch:
-        """Generate and evaluate one candidate interval inside the actor.
+        """Generate and evaluate one candidate interval inside the worker.
 
         Args:
             start: First one-based candidate index (inclusive).
@@ -351,31 +413,54 @@ class _FilterActor:
             keep_accepted,
         )
 
+
+class _FilterWorkerFactory:
+    """Picklable factory creating persistent :class:`_FilterActor` workers.
+
+    Optionally attaches substrate coordinates and atomic numbers from a POSIX
+    :class:`arrayff.parallel.SharedArrayBundle` so local worker processes share
+    large substrates with zero pickle duplication.
+    """
+
+    def __init__(
+        self,
+        filters: Sequence[FilterStage],
+        threads: int,
+        generator: Any,
+        *,
+        substrate_shm_ref: aff_parallel.SharedArrayRef | None = None,
+    ) -> None:
+        """Store shared filter chain, thread budget, generator and SHM ref."""
+        self._filters = tuple(filters)
+        self._threads = int(threads)
+        self._generator = generator
+        self._substrate_shm_ref = substrate_shm_ref
+
+    def __call__(self, slot: int) -> _FilterActor:
+        """Instantiate one persistent worker for ``slot``."""
+        del slot
+        gen = self._generator
+        if self._substrate_shm_ref is not None and gen is not None:
+            resolved, _ = aff_parallel.resolve_shared_arrays(
+                self._substrate_shm_ref, copy=False, readonly=True
+            )
+            sub = getattr(gen, "substrate", None)
+            if isinstance(sub, Atoms):
+                sub.arrays["positions"] = resolved["positions"]
+                sub.arrays["numbers"] = resolved["numbers"]
+        return _FilterActor(
+            self._filters,
+            threads=self._threads,
+            generator=gen,
+        )
+
+
 def _setup_ray(
     workers: int,
     cpus_per_actor: int,
     address: str | None,
 ) -> tuple[Any, int, int]:
-    """Initialise Ray and size the actor pool.
-
-    A local Ray instance is started with exactly as many logical CPUs as the
-    configured workers need, so the actor count follows ``parallel.n_jobs``
-    and every actor receives ``parallel.threads_per_worker`` CPUs. When an
-    existing cluster is reused, the pool is clamped to the CPUs it advertises.
-    An existing local instance is reused as-is.
-
-    Args:
-        workers: Configured worker count, i.e. the desired actor count.
-        cpus_per_actor: CPUs reserved by one actor.
-        address: Ray cluster address, or ``None`` for a local instance.
-
-    Returns:
-        tuple[Any, int, int]: The imported ``ray`` module, the actor count
-        and the CPU reservation per actor.
-
-    Raises:
-        Exception: If Ray cannot be initialised.
-    """
+    """Initialise Ray and size the actor pool (compatibility helper)."""
     import ray  # noqa: PLC0415 - optional dependency # type: ignore
 
     cpus = max(1, int(cpus_per_actor))
@@ -398,6 +483,150 @@ def _setup_ray(
             ray.shutdown()
         raise
 
+
+def _run_pool_stream(
+    pool: Any,
+    generator: Any,
+    filters: Sequence[FilterStage],
+    records_path: Path,
+    accepted_path: Path,
+    *,
+    storage: _Storage,
+    first: int,
+    last: int,
+    chunk_factor: int,
+) -> tuple[dict[str, Any], int]:
+    """Stream interval tiles over an already-opened ``WorkerPoolProtocol``."""
+    dedup = _GlobalDedup.from_filters(filters)
+    keep_accepted = dedup is not None
+    n_workers = max(1, int(pool.size))
+    offsets = getattr(generator, "offsets", None)
+    ranges = _plan_ranges(
+        first, last, n_workers, chunk_factor, filters, offsets=offsets
+    )
+    window = max(1, min(len(ranges), n_workers * 2))
+    buffer_limit = max(64, n_workers * _REORDER_FACTOR)
+    stream = aff_parallel.iter_ordered_pool(
+        pool,
+        "evaluate_interval",
+        ranges,
+        args_fn=lambda rng: (rng[0], rng[1], storage, keep_accepted),
+        inflight_limit=window,
+        buffer_limit=buffer_limit,
+    )
+    summary = _stream_into_sidecars(
+        stream,
+        records_path=records_path,
+        accepted_path=accepted_path,
+        storage=storage,
+        dedup=dedup,
+    )
+    return summary, n_workers
+
+
+def _run_worker_pool(
+    engine: str,
+    generator: Any,
+    filters: Sequence[FilterStage],
+    records_path: Path,
+    accepted_path: Path,
+    *,
+    storage: _Storage,
+    first: int,
+    last: int,
+    workers: int,
+    threads_per_worker: int,
+    chunk_factor: int,
+    address: str | None = None,
+    scheduler_file: str | None = None,
+    interface: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Evaluate an interval via a unified persistent ``arrayff`` worker pool.
+
+    Supports ``"multiprocessing"`` (``LocalWorkerPool`` with zero-copy
+    ``SharedArrayBundle`` substrate transport), ``"ray"`` (``RayWorkerPool``),
+    ``"dask"`` (``DaskWorkerPool(use_actors=True)``), and ``"dask-mpi"``.
+    """
+    cpus = max(1, int(threads_per_worker))
+    pool_kw: dict[str, Any] = {"worker_threads": cpus}
+    if engine == "ray":
+        pool_kw["cpus_per_worker"] = cpus
+        if address is not None:
+            pool_kw["address"] = address
+        pool_kw["worker_env"] = {name: str(cpus) for name in _THREAD_ENV}
+    elif engine in ("dask", "dask-mpi"):
+        pool_kw["use_actors"] = True
+        pool_kw["max_inflight_per_worker"] = 2
+        if address is not None and engine == "dask":
+            pool_kw["address"] = address
+        if scheduler_file is not None and engine == "dask":
+            pool_kw["scheduler_file"] = scheduler_file
+        if interface is not None:
+            pool_kw["interface"] = interface
+        if engine == "dask-mpi":
+            pool_kw["shutdown_mpi_on_exit"] = True
+
+    req_size = None if (engine == "dask-mpi" and workers <= 1) else workers
+    sub = getattr(generator, "substrate", None)
+    use_shm = (
+        engine == "multiprocessing"
+        and isinstance(sub, Atoms)
+        and len(sub) >= _SHM_SUBSTRATE_THRESHOLD
+    )
+    if use_shm:
+        assert isinstance(sub, Atoms)
+        with aff_parallel.SharedArrayBundle(
+            {
+                "positions": np.ascontiguousarray(
+                    sub.positions, dtype=np.float64
+                ),
+                "numbers": np.ascontiguousarray(sub.numbers, dtype=np.int64),
+            }
+        ) as shm_bundle:
+            factory = _FilterWorkerFactory(
+                filters,
+                cpus,
+                generator,
+                substrate_shm_ref=shm_bundle.ref,
+            )
+            with aff_parallel.get_worker_pool(
+                factory,
+                backend=engine,
+                size=req_size,
+                **pool_kw,
+            ) as pool:
+                return _run_pool_stream(
+                    pool,
+                    generator,
+                    filters,
+                    records_path,
+                    accepted_path,
+                    storage=storage,
+                    first=first,
+                    last=last,
+                    chunk_factor=chunk_factor,
+                )
+
+    factory = _FilterWorkerFactory(filters, cpus, generator)
+    with aff_parallel.get_worker_pool(
+        factory,
+        backend=engine,
+        size=req_size,
+        **pool_kw,
+    ) as pool:
+        return _run_pool_stream(
+            pool,
+            generator,
+            filters,
+            records_path,
+            accepted_path,
+            storage=storage,
+            first=first,
+            last=last,
+            chunk_factor=chunk_factor,
+        )
+
+
 def _run_ray(
     generator: Any,
     filters: Sequence[FilterStage],
@@ -413,160 +642,81 @@ def _run_ray(
     address: str | None,
     allow_fallback: bool,
 ) -> tuple[dict[str, Any] | None, int]:
-    """Evaluate an index interval with a Ray actor pool of interval tiles.
-
-    Each actor owns its own copy of the filters and generator, generates
-    trials locally for an assigned ``[start, stop]`` interval and returns
-    only the compact records that reach a sidecar (and, by default, only
-    the adsorbate atoms for accepted structures). Driver-side global
-    deduplication and sidecar writes run in candidate-index order with a
-    bounded number of chunks in flight and buffered.
-
-    Args:
-        generator: Process A, shared read-only with every actor.
-        filters: Process-B tiers, copied into every actor.
-        records_path: Path of the JSONL sidecar to write.
-        accepted_path: Path of the accepted-structure database to write.
-        storage: Which records and structures reach the sidecars.
-        first: First one-based index (inclusive).
-        last: Last one-based index (inclusive).
-        workers: Configured worker count, i.e. the desired actor count.
-        threads_per_worker: BLAS and Torch thread budget and CPU reservation
-            of one actor.
-        chunk_factor: Interval tiles per actor.
-        address: Ray cluster address, or ``None`` for a local instance.
-        allow_fallback: Whether an unavailable Ray falls back to joblib.
-
-    Returns:
-        tuple[dict[str, Any] | None, int]: The interval statistics and the
-        actor count, or ``(None, 0)`` when Ray is unavailable and a fallback
-        is allowed.
-    """
+    """Evaluate an interval via ``RayWorkerPool`` with auto fallback."""
     try:
-        import ray  # noqa: PLC0415 - optional dependency # type: ignore
-        from ray.util.actor_pool import ActorPool  # noqa: PLC0415 # type: ignore
-    except Exception as error:  # noqa: BLE001 - fallback needs any failure
+        return _run_worker_pool(
+            "ray",
+            generator,
+            filters,
+            records_path,
+            accepted_path,
+            storage=storage,
+            first=first,
+            last=last,
+            workers=workers,
+            threads_per_worker=threads_per_worker,
+            chunk_factor=chunk_factor,
+            address=address,
+        )
+    except Exception as error:  # noqa: BLE001 - auto fallback needs any failure
         if allow_fallback:
-            _LOG.warning("Ray is not importable (%s); using joblib.", error)
+            _LOG.warning("Ray could not run (%s); using joblib.", error)
             return None, 0
         raise
 
-    started_here = not ray.is_initialized()
-    try:
-        ray, n_actors, cpus = _setup_ray(
-            workers, max(1, int(threads_per_worker)), address
+
+def _run_mpi(
+    generator: Any,
+    filters: Sequence[FilterStage],
+    records_path: Path,
+    accepted_path: Path,
+    *,
+    storage: _Storage,
+    first: int,
+    last: int,
+    workers: int,
+    threads_per_worker: int,
+    chunk_factor: int,
+) -> tuple[dict[str, Any], int]:
+    """Evaluate a candidate interval via ``MPIWorkerPoolSession``."""
+    cpus = max(1, int(threads_per_worker))
+    factory = _FilterWorkerFactory(filters, cpus, generator)
+    with aff_parallel.MPIWorkerPoolSession(
+        factory,
+        size=workers if workers > 1 else None,
+        worker_threads=cpus,
+    ) as pool:
+        if pool is None:
+            return {
+                "total": 0,
+                "accepted": 0,
+                "first_failed": {},
+                "n_duplicates_global": 0,
+            }, 0
+        return _run_pool_stream(
+            pool,
+            generator,
+            filters,
+            records_path,
+            accepted_path,
+            storage=storage,
+            first=first,
+            last=last,
+            chunk_factor=chunk_factor,
         )
-    except Exception as error:
-        if allow_fallback:
-            _LOG.warning("Ray could not start (%s); using joblib.", error)
-            return None, 0
-        raise
 
-    actor_cls = ray.remote(num_cpus=cpus)(_FilterActor)
-    filters_ref = ray.put(tuple(filters))
-    generator_ref = ray.put(generator)
-    actors: list[Any] = []
-    dedup = _GlobalDedup.from_filters(filters)
-    keep_accepted = dedup is not None
-    ranges = _plan_ranges(first, last, n_actors, chunk_factor, filters)
-    n_actors = max(1, min(int(n_actors), len(ranges)))
-    ordinal_by_start = {
-        int(begin): index for index, (begin, _) in enumerate(ranges)
-    }
-    window = max(1, min(len(ranges), int(n_actors) * 2))
-    buffer_limit = max(64, int(n_actors) * _REORDER_FACTOR)
-    totals: dict[str, Any] = {
-        "total": 0,
-        "accepted": 0,
-        "first_failed": Counter(),
-        "n_duplicates_global": 0,
-    }
-    records_path.unlink(missing_ok=True)
-    accepted_path.unlink(missing_ok=True)
 
-    def submit(actor: Any, item: tuple[int, int]) -> Any:
-        begin, end = item
-        return actor.evaluate_interval.remote(
-            begin, end, storage, keep_accepted
-        )
-
-    try:
-        for _ in range(int(n_actors)):
-            actors.append(
-                actor_cls.remote(
-                    filters_ref, int(threads_per_worker), generator_ref
-                )
-            )
-        pool = ActorPool(actors)
-        reorder: ReorderBuffer[_IntervalBatch] = ReorderBuffer()
-        pending = 0
-        exhausted = False
-        tasks = iter(ranges)
-        records_stream = (
-            None
-            if storage.records == "none"
-            else _open_text(records_path, storage.compression)
-        )
-        try:
-            with connect(str(accepted_path), use_lock_file=False) as database:
-                while True:
-                    while (
-                        not exhausted
-                        and pending < window
-                        and len(reorder) < buffer_limit
-                    ):
-                        try:
-                            item = next(tasks)
-                        except StopIteration:
-                            exhausted = True
-                            break
-                        pool.submit(submit, item)
-                        pending += 1
-                    if pending == 0:
-                        break
-                    batch = pool.get_next_unordered()
-                    pending -= 1
-                    ordinal = ordinal_by_start[int(batch.start)]
-                    reorder.push(ordinal, batch)
-                    for ready in reorder.drain_ready():
-                        _consume_batch(
-                            ready,
-                            storage=storage,
-                            records_stream=records_stream,
-                            database=database,
-                            dedup=dedup,
-                            totals=totals,
-                        )
-                for ready in reorder.drain_remaining():
-                    _consume_batch(
-                        ready,
-                        storage=storage,
-                        records_stream=records_stream,
-                        database=database,
-                        dedup=dedup,
-                        totals=totals,
-                    )
-        finally:
-            if records_stream is not None:
-                records_stream.close()
-    finally:
-        for actor in actors:
-            try:
-                ray.kill(actor, no_restart=True)
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                pass
-        if started_here and ray.is_initialized():
-            try:
-                ray.shutdown()
-            except Exception:  # noqa: BLE001 - best-effort cleanup
-                pass
-
-    return {
-        "total": totals["total"],
-        "accepted": totals["accepted"],
-        "first_failed": dict(totals["first_failed"]),
-        "n_duplicates_global": int(totals["n_duplicates_global"]),
-    }, n_actors
+def _eval_range_task(
+    rng: tuple[int, int],
+    generator: Any,
+    filters: Sequence[FilterStage],
+    storage: _Storage,
+    keep_accepted: bool,
+) -> _IntervalBatch:
+    """Picklable top-level interval evaluator for ``iter_ordered_joblib``."""
+    return _evaluate_interval(
+        generator, filters, rng[0], rng[1], storage, keep_accepted
+    )
 
 
 def _run_chunks(
@@ -586,173 +736,64 @@ def _run_chunks(
     threads_per_worker: int,
     verbose: int,
 ) -> list[dict[str, Any]]:
-    """Evaluate an index interval and stream batches into the sidecars.
-
-    The shared generator is sent to each worker process once through the
-    joblib initializer, and interval batches are consumed in candidate
-    order as they finish (``return_as="generator"`` with ``batch_size=1``
-    and ``pre_dispatch=2*workers``). Global deduplication and sidecar
-    writing happen directly on the driver, without intermediate chunk
-    files or a second SQLite merge pass.
-
-    Args:
-        generator: Process A.
-        filters: Process-B tiers.
-        records_path: Path of the merged JSONL sidecar.
-        accepted_path: Path of the merged accepted-structure database.
-        storage: Which records and structures reach the sidecars.
-        first: First one-based index (inclusive).
-        last: Last one-based index (inclusive).
-        output_dir: Campaign output directory.
-        n_jobs: Configured joblib worker count.
-        backend: joblib backend.
-        workers: Effective worker count used for chunk sizing.
-        chunk_factor: Chunks per worker.
-        threads_per_worker: BLAS and Torch thread budget per worker.
-        verbose: joblib verbosity.
-
-    Returns:
-        list[dict[str, Any]]: One aggregated stat mapping for the interval.
-    """
+    """Evaluate an index interval serially or via ``iter_ordered_joblib``."""
     legacy_chunks = output_dir / ".chunks"
     if legacy_chunks.exists():
         shutil.rmtree(legacy_chunks)
 
+    offsets = getattr(generator, "offsets", None)
     ranges = _plan_ranges(
         first,
         last,
         1 if n_jobs == 1 else workers,
         chunk_factor,
         filters,
+        offsets=offsets,
     )
-    ordinal_by_start = {
-        int(begin): index for index, (begin, _) in enumerate(ranges)
-    }
     dedup = _GlobalDedup.from_filters(filters)
     keep_accepted = dedup is not None and n_jobs != 1
-    records_path.unlink(missing_ok=True)
-    accepted_path.unlink(missing_ok=True)
-    totals: dict[str, Any] = {
-        "total": 0,
-        "accepted": 0,
-        "first_failed": Counter(),
-        "n_duplicates_global": 0,
-    }
 
-    def consume_stream(batches: Any, *, unordered: bool = False) -> None:
-        assert records_stream is not None or storage.records == "none"
-        with connect(str(accepted_path), use_lock_file=False) as database:
-            if not unordered:
-                for batch in batches:
-                    _consume_batch(
-                        batch,
-                        storage=storage,
-                        records_stream=records_stream,
-                        database=database,
-                        dedup=dedup if keep_accepted else None,
-                        totals=totals,
-                    )
-                return
-            reorder: ReorderBuffer[_IntervalBatch] = ReorderBuffer()
-            for batch in batches:
-                ordinal = ordinal_by_start[int(batch.start)]
-                reorder.push(ordinal, batch)
-                for ready in reorder.drain_ready():
-                    _consume_batch(
-                        ready,
-                        storage=storage,
-                        records_stream=records_stream,
-                        database=database,
-                        dedup=dedup if keep_accepted else None,
-                        totals=totals,
-                    )
-            for ready in reorder.drain_remaining():
-                _consume_batch(
-                    ready,
-                    storage=storage,
-                    records_stream=records_stream,
-                    database=database,
-                    dedup=dedup if keep_accepted else None,
-                    totals=totals,
-                )
+    if n_jobs == 1:
+        batch = _evaluate_interval(
+            generator,
+            filters,
+            first,
+            last,
+            storage,
+            keep_accepted=False,
+        )
+        summary = _stream_into_sidecars(
+            [batch],
+            records_path=records_path,
+            accepted_path=accepted_path,
+            storage=storage,
+            dedup=None,
+        )
+        return [summary]
 
-    records_stream = (
-        None
-        if storage.records == "none"
-        else _open_text(records_path, storage.compression)
+    worker_fn = functools.partial(
+        _eval_range_task,
+        generator=generator,
+        filters=filters,
+        storage=storage,
+        keep_accepted=keep_accepted,
     )
-    gen_file: Path | None = None
-    try:
-        if n_jobs == 1:
-            batch = _evaluate_interval(
-                generator,
-                filters,
-                first,
-                last,
-                storage,
-                keep_accepted=False,
-            )
-            consume_stream([batch])
-        elif backend in {"loky", "multiprocessing"}:
-            run_id = uuid.uuid4().hex
-            with tempfile.NamedTemporaryFile(
-                dir=output_dir,
-                prefix=".gen_",
-                suffix=".pkl",
-                delete=False,
-            ) as tmp:
-                pickle.dump(generator, tmp, protocol=pickle.HIGHEST_PROTOCOL)
-                gen_file = Path(tmp.name)
-            iterator = Parallel(
-                n_jobs=n_jobs,
-                backend=backend,
-                verbose=verbose,
-                initializer=_init_worker,
-                initargs=(threads_per_worker,),
-                return_as="generator_unordered",
-                pre_dispatch=2 * max(1, int(workers)),
-                batch_size=1,
-            )(
-                delayed(_run_interval_worker)(
-                    run_id,
-                    str(gen_file),
-                    filters,
-                    begin,
-                    end,
-                    storage,
-                    keep_accepted,
-                )
-                for begin, end in ranges
-            )
-            consume_stream(iterator, unordered=True)
-        else:
-            iterator = Parallel(
-                n_jobs=n_jobs,
-                backend=backend,
-                verbose=verbose,
-                initializer=_init_worker,
-                initargs=(threads_per_worker,),
-                return_as="generator_unordered",
-                pre_dispatch=2 * max(1, int(workers)),
-                batch_size=1,
-            )(
-                delayed(_evaluate_interval)(
-                    generator, filters, begin, end, storage, keep_accepted
-                )
-                for begin, end in ranges
-            )
-            consume_stream(iterator, unordered=True)
-    finally:
-        if gen_file is not None:
-            gen_file.unlink(missing_ok=True)
-        if records_stream is not None:
-            records_stream.close()
-
-    return [
-        {
-            "total": totals["total"],
-            "accepted": totals["accepted"],
-            "first_failed": dict(totals["first_failed"]),
-            "n_duplicates_global": int(totals["n_duplicates_global"]),
-        }
-    ]
+    stream = aff_parallel.iter_ordered_joblib(
+        worker_fn,
+        ranges,
+        workers=int(workers),
+        backend=backend,
+        worker_threads=max(1, int(threads_per_worker)),
+        pre_dispatch=2 * max(1, int(workers)),
+        batch_size=1,
+        buffer_limit=max(64, max(1, int(workers)) * _REORDER_FACTOR),
+        verbose=int(verbose),
+    )
+    summary = _stream_into_sidecars(
+        stream,
+        records_path=records_path,
+        accepted_path=accepted_path,
+        storage=storage,
+        dedup=dedup if keep_accepted else None,
+    )
+    return [summary]

@@ -111,6 +111,8 @@ class _DrawStream:
             self._skip_blocks(0)
         elif block_id != self.block_id + 1:
             self._skip_blocks(block_id)
+        assert self.directions_rng is not None
+        assert self.distances_rng is not None
         directions = self.directions_rng.normal(size=(_BLOCK, 3))
         directions = directions / np.linalg.norm(directions, axis=1)[:, None]
         if self.hemisphere and self.normal is not None:
@@ -118,6 +120,7 @@ class _DrawStream:
         if self.fixed_orientation:
             quaternions = np.tile(_IDENTITY, (_BLOCK, 1))
         else:
+            assert self.quaternions_rng is not None
             quaternions = self.quaternions_rng.normal(size=(_BLOCK, 4))
             quaternions = quaternions / np.linalg.norm(
                 quaternions, axis=1
@@ -135,6 +138,9 @@ class _DrawStream:
         if block_id != self.block_id:
             self._fill_block(block_id)
         offset = int(draw) % _BLOCK
+        assert self.directions is not None
+        assert self.quaternions is not None
+        assert self.fractions is not None
         direction = self.directions[offset]
         quaternion = self.quaternions[offset]
         fraction = float(self.fractions[offset])
@@ -159,6 +165,8 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
     Attributes:
         seed: Seed of the random streams.
     """
+
+    _supports_batch_coords: bool = False
 
     def __init__(self, *args: Any, seed: int = 0, **kwargs: Any) -> None:
         """Build the component table and store the seed.

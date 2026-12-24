@@ -56,7 +56,9 @@ from adsorption.runner.engines import (  # noqa: F401
     _FilterActor,
     _init_worker,
     _run_chunks,
+    _run_mpi,
     _run_ray,
+    _run_worker_pool,
     _setup_ray,
     _split,
     _TrialVerdict,
@@ -164,6 +166,9 @@ def run_config(
         parallel_cfg.get("engine", "auto") if engine is None else engine
     )
     ray_address = parallel_cfg.get("ray_address")
+    cluster_address = parallel_cfg.get("address", ray_address)
+    scheduler_file = parallel_cfg.get("scheduler_file")
+    interface = parallel_cfg.get("interface")
     if n_jobs == 0:
         raise ValueError("n_jobs must not be zero.")
     workers = _workers(n_jobs)
@@ -184,6 +189,13 @@ def run_config(
             f"{threads_per_worker}."
         )
     selected_engine = _resolve_engine(requested_engine, n_jobs)
+    if selected_engine == "dask-mpi":
+        import arrayff.parallel as aff_parallel  # noqa: PLC0415
+
+        aff_parallel.bootstrap_dask_mpi(
+            worker_threads=max(1, int(threads_per_worker)),
+            interface=None if interface is None else str(interface),
+        )
 
     generator, info = _build_generator(config)
     filters = _build_filters(config)
@@ -240,7 +252,7 @@ def run_config(
             workers=workers,
             threads_per_worker=threads_per_worker,
             chunk_factor=chunk_factor,
-            address=None if ray_address is None else str(ray_address),
+            address=None if cluster_address is None else str(cluster_address),
             allow_fallback=str(requested_engine).strip().lower() == "auto",
         )
         if ray_results is None:
@@ -264,6 +276,62 @@ def run_config(
             )
         else:
             results = [ray_results]
+    elif current_engine in ("multiprocessing", "dask", "dask-mpi"):
+        eff_pool_workers = (
+            0 if (n_jobs < 0 and current_engine == "dask-mpi") else workers
+        )
+        pool_result, n_actors = _run_worker_pool(
+            current_engine,
+            generator,
+            filters,
+            records_path,
+            accepted_path,
+            storage=storage,
+            first=first,
+            last=last,
+            workers=eff_pool_workers,
+            threads_per_worker=threads_per_worker,
+            chunk_factor=chunk_factor,
+            address=None if cluster_address is None else str(cluster_address),
+            scheduler_file=(
+                None if scheduler_file is None else str(scheduler_file)
+            ),
+            interface=None if interface is None else str(interface),
+        )
+        results = [pool_result]
+    elif current_engine == "mpi":
+        eff_mpi_workers = 0 if n_jobs < 0 else workers
+        mpi_result, n_actors = _run_mpi(
+            generator,
+            filters,
+            records_path,
+            accepted_path,
+            storage=storage,
+            first=first,
+            last=last,
+            workers=eff_mpi_workers,
+            threads_per_worker=threads_per_worker,
+            chunk_factor=chunk_factor,
+        )
+        if n_actors == 0:
+            seconds = time.perf_counter() - started
+            return RunSummary(
+                total=0,
+                accepted=0,
+                rejected=0,
+                first_failed={},
+                records_path=records_path,
+                accepted_path=accepted_path,
+                summary_path=output_dir / "summary.json",
+                seconds=seconds,
+                signature=dict(generator.signature()),
+                n_sites=info["n_sites"],
+                n_conformers=info["n_conformers"],
+                n_rotatable_bonds=info["n_rotatable_bonds"],
+                engine=current_engine,
+                n_actors=0,
+            )
+        results = [mpi_result]
     else:
         results = _run_chunks(
             generator,
@@ -319,7 +387,11 @@ def run_config(
         "stop": last,
         "n_jobs": n_jobs,
         "engine": current_engine,
-        "backend": "ray" if current_engine == "ray" else backend,
+        "backend": (
+            current_engine
+            if current_engine in ("ray", "dask", "dask-mpi", "mpi")
+            else backend
+        ),
         "n_actors": n_actors,
         "seconds": seconds,
         "n_sites": info["n_sites"],

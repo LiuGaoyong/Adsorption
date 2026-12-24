@@ -37,6 +37,11 @@ if TYPE_CHECKING:
         matches_reference,
         nearest_site,
     )
+    from adsorption.analysis.ensemble import (
+        BoltzmannEnsembleResult,
+        boltzmann_ensemble,
+        ensemble_from_structures,
+    )
     from adsorption.analysis.labels import (
         LabelThresholds,
         adsorbate_bonds,
@@ -64,17 +69,20 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "BoltzmannEnsembleResult",
     "LabelThresholds",
     "adsorbate_azimuth",
     "adsorbate_tilt",
     "adsorbate_bonds",
     "analyse_runs",
+    "boltzmann_ensemble",
     "budget_report",
     "classify_motifs_and_basins",
     "cluster_minima",
     "covering_radius",
     "dedup_report",
     "direction_grid_report",
+    "ensemble_from_structures",
     "fingerprint",
     "height_uniformity",
     "index_report",
@@ -93,6 +101,10 @@ __all__ = [
 ]
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "BoltzmannEnsembleResult": (
+        "adsorption.analysis.ensemble",
+        "BoltzmannEnsembleResult",
+    ),
     "LabelThresholds": ("adsorption.analysis.labels", "LabelThresholds"),
     "adsorbate_azimuth": (
         "adsorption.analysis.criteria",
@@ -101,6 +113,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "adsorbate_bonds": ("adsorption.analysis.labels", "adsorbate_bonds"),
     "adsorbate_tilt": ("adsorption.analysis.criteria", "adsorbate_tilt"),
     "analyse_runs": ("adsorption.analysis.recall", "analyse_runs"),
+    "boltzmann_ensemble": (
+        "adsorption.analysis.ensemble",
+        "boltzmann_ensemble",
+    ),
     "budget_report": ("adsorption.analysis.light", "budget_report"),
     "classify_motifs_and_basins": (
         "adsorption.analysis.basins",
@@ -112,6 +128,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "direction_grid_report": (
         "adsorption.analysis.light",
         "direction_grid_report",
+    ),
+    "ensemble_from_structures": (
+        "adsorption.analysis.ensemble",
+        "ensemble_from_structures",
     ),
     "fingerprint": ("adsorption.analysis.basins", "fingerprint"),
     "height_uniformity": (

@@ -1,6 +1,6 @@
 # ruff: noqa D103 E501
-"""Tests of the protocol corrections: contact distance, hemisphere, key
-permutation invariance, basin deduplication and the reference policy."""
+"""Tests for contact distance, hemisphere normals, canonical key permutation
+invariance, basin deduplication, rigid-body relaxation, and reference policy."""
 
 import numpy as np
 import pytest

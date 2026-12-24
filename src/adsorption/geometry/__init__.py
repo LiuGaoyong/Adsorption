@@ -91,6 +91,7 @@ from adsorption.geometry.site_sources import (
     SiteSource,
     SiteSpec,
     TopLayerSites,
+    WardSiteSelection,
 )
 
 __all__ = [
@@ -127,6 +128,7 @@ __all__ = [
     "SiteSpec",
     "SuperFibonacciSO3",
     "TopLayerSites",
+    "WardSiteSelection",
     "adaptive_bounds",
     "adaptive_contact",
     "adaptive_environment",

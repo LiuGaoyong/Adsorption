@@ -4,18 +4,40 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
-from arrayff.neighbors import MICKDTree, complete_cell
+from arrayff.neighbors import MICKDTree, cartesian_lattice_shifts
 from ase.data import covalent_radii as COV_R
 from graphatoms.geometry.neighbors import SpatialNeighborIndex
-from graphatoms.geometry.sample import fibonacci_lattice
+from graphatoms.geometry.sample import antipodal_fibonacci_lattice
 from scipy.spatial.transform import Rotation as Rot
+
+from adsorption.geometry.mic import displacements_mic
 
 if TYPE_CHECKING:
     from graphatoms.system.gas import Gas
     from graphatoms.system.graph import SysGraph
+
+
+class _ImageTree(Protocol):
+    """Structural interface shared by ArrayFF and GraphAtoms ``MICKDTree``."""
+
+    cutoff: float
+
+    def query_all_images(
+        self,
+        p1: np.ndarray,
+        cutoff: float | None = None,
+        *,
+        workers: int = 1,
+        wrapped: bool = False,
+        vector_convention: Literal[
+            "target_minus_query", "query_minus_target"
+        ] = "target_minus_query",
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return every periodic image within ``cutoff``."""
+        ...
 
 __all__ = [
     "SiteFrame",
@@ -133,12 +155,9 @@ def compute_site_frame(
 
     core_pos = positions[core].copy()
     if len(core) > 1 and is_per:
-        full = complete_cell(cell, pbc)
-        inv_full = np.linalg.inv(full)
+        # Compact spanning-tree MIC unwrap around core[0] (skew-cell safe).
         ref = core_pos[0]
-        frac = (core_pos - ref) @ inv_full
-        frac = np.where(pbc, frac - np.round(frac), frac)
-        core_pos = ref + frac @ full
+        core_pos = ref + displacements_mic(core_pos - ref, cell, pbc)
 
     center = core_pos.mean(axis=0)
     core_radius = (
@@ -147,16 +166,18 @@ def compute_site_frame(
         else 0.0
     )
 
-    tree: MICKDTree | None = None
+    tree: _ImageTree | None = None
     if (
         isinstance(spatial_index, SpatialNeighborIndex)
         and spatial_index.cutoff >= cutoff
     ):
         tree = spatial_index.tree
     elif (
-        isinstance(spatial_index, MICKDTree) and spatial_index.cutoff >= cutoff
+        spatial_index is not None
+        and callable(getattr(spatial_index, "query_all_images", None))
+        and float(getattr(spatial_index, "cutoff", -1.0)) >= cutoff
     ):
-        tree = spatial_index
+        tree = spatial_index  # type: ignore[assignment]
     if tree is None:
         tree = MICKDTree(
             positions,
@@ -178,18 +199,28 @@ def compute_site_frame(
         cos_alpha = np.sqrt(np.maximum(0.0, 1.0 - sin_alpha * sin_alpha))
         alpha = np.arccos(np.clip(cos_alpha, -1.0, 1.0))
 
-        dirs = fibonacci_lattice(max(64, int(n_samples)))
+        dirs = antipodal_fibonacci_lattice(max(64, int(n_samples)))
         dots = np.clip(dirs @ v_hat.T, -1.0, 1.0)
         ang = np.arccos(dots) - alpha[None, :]
         clearance = np.min(ang, axis=1)
         best_val = float(np.max(clearance))
         top = clearance >= best_val - 0.08
-        mean_dir = dirs[top].mean(axis=0)
+        top_dirs = dirs[top]
+        # Over-core cone cap: keep directions clustering around the best ray
+        # (prevents antipodal cancellation on symmetric 2D sheets such as
+        # graphene/h-BN, breaking symmetric ties toward +z).
+        best_indices = np.flatnonzero(clearance >= best_val - 1e-4)
+        best_idx = int(
+            best_indices[int(np.argmax(dirs[best_indices, 2]))]
+        )
+        anchor_dir = dirs[best_idx]
+        same_hemi = (top_dirs @ anchor_dir) > 0.0
+        mean_dir = top_dirs[same_hemi].mean(axis=0)
         norm_m = float(np.linalg.norm(mean_dir))
         if norm_m > 1e-6:
             normal = mean_dir / norm_m
         else:
-            normal = dirs[int(np.argmax(clearance))].copy()
+            normal = anchor_dir.copy()
     else:
         normal = np.array([0.0, 0.0, 1.0], dtype=float)
 
@@ -322,16 +353,27 @@ def generate_adsorption_poses(
                 continue
             others = np.delete(local, idx, axis=0)
             outward = others.mean(axis=0)
+            center_anchored_linear = False
             if float(np.linalg.norm(outward)) < 1e-6:
-                outward = e1
+                if is_linear:
+                    # Center-anchored symmetric linear molecule (e.g. CO2):
+                    # align axis parallel to surface and scan azimuth.
+                    outward, _ = _orthonormal_tangents(e1)
+                    center_anchored_linear = True
+                else:
+                    outward = e1
             rot0 = _rotation_aligning(outward, frame.normal)
             base = local @ rot0.T
-            angles = [0.0] if is_linear else az_angles.tolist()
+            angles = (
+                [0.0]
+                if (is_linear and not center_anchored_linear)
+                else az_angles.tolist()
+            )
             for theta in angles:
                 rz = Rot.from_rotvec(theta * frame.normal).as_matrix()
                 pose = base @ rz.T + (frame.center + h * frame.normal)
                 candidates.append(pose)
-        else:
+        elif len(anc) == 2:
             a0, a1 = anc[0], anc[1]
             mid = 0.5 * (g_pos[a0] + g_pos[a1])
             local = g_pos - mid
@@ -358,6 +400,52 @@ def generate_adsorption_poses(
                 rot_mat = s_basis @ m_basis.T
                 pose = local @ rot_mat.T + (frame.center + h * frame.normal)
                 candidates.append(pose)
+        else:
+            # Multidentate (>= 3) anchors: SVD plane alignment onto site normal.
+            anc_idx = np.asarray(anc, dtype=np.intp)
+            anc_pos = g_pos[anc_idx]
+            anc_mid = anc_pos.mean(axis=0)
+            local = g_pos - anc_mid
+            anc_rel = anc_pos - anc_mid
+            _, _, vt_a = np.linalg.svd(anc_rel, full_matrices=True)
+            mz = vt_a[2]
+            if float(np.linalg.norm(mz)) < 1e-8:
+                mz = e3
+            mz = mz / np.linalg.norm(mz)
+            out_raw = local.mean(axis=0)
+            if float(np.dot(out_raw, mz)) < 0.0:
+                mz = -mz
+            mx_hint = vt_a[0]
+            mx, my = _orthonormal_tangents(mz, hint=mx_hint)
+            m_basis = np.column_stack([mx, my, mz])
+            r_ads = float(np.mean(COV_R[g_nums[anc_idx]]))
+            h = _safe_height(r_ads)
+            for theta in az_angles.tolist():
+                rz = Rot.from_rotvec(theta * frame.normal).as_matrix()
+                t1 = rz @ frame.tangent1
+                t2 = rz @ frame.tangent2
+                s_basis = np.column_stack([t1, t2, frame.normal])
+                rot_mat = s_basis @ m_basis.T
+                pose = local @ rot_mat.T + (frame.center + h * frame.normal)
+                candidates.append(pose)
+
+    # Precompute non-zero periodic lattice shifts for self-image clash checks.
+    is_per = bool(sys.is_periodic)
+    self_shifts: np.ndarray | None = None
+    pair_cut_mat: np.ndarray | None = None
+    if is_per:
+        cell_arr = np.asarray(sys.ase_cell.array, dtype=float)
+        pbc_arr = np.asarray(sys.ase_pbc, dtype=bool).reshape(3)
+        g_cov = np.asarray(COV_R[g_nums], dtype=float)
+        pair_cut_mat = (g_cov[:, None] + g_cov[None, :]) * float(clash_scale)
+        g_span = float(
+            np.linalg.norm(g_pos - g_com, axis=1).max() if n_gas > 1 else 0.0
+        )
+        reach = 2.0 * g_span + float(pair_cut_mat.max()) + 0.1
+        shifts = cartesian_lattice_shifts(cell_arr, pbc_arr, reach)
+        nonzero = np.linalg.norm(shifts, axis=1) > 1e-6
+        if np.any(nonzero):
+            self_shifts = shifts[nonzero]
 
     valid: list[np.ndarray] = []
     for pose in candidates:
@@ -365,6 +453,13 @@ def generate_adsorption_poses(
             pose, g_nums, scale=float(clash_scale)
         ):
             continue
+        if self_shifts is not None and pair_cut_mat is not None:
+            diff = pose[None, :, :] - pose[:, None, :]
+            img_d = np.linalg.norm(
+                diff[None, :, :, :] + self_shifts[:, None, None, :], axis=-1
+            )
+            if bool(np.any(img_d < pair_cut_mat[None, :, :])):
+                continue
         if any(float(np.max(np.abs(pose - prev))) < 1e-3 for prev in valid):
             continue
         valid.append(pose)

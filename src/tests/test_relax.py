@@ -262,6 +262,14 @@ def test_joblib_matches_serial(tmp_path) -> None:
     _assert_references_close(serial_refs, parallel_refs)
 
 
+def test_multiprocessing_worker_pool_matches_serial(tmp_path) -> None:
+    """Persistent LocalWorkerPool matches serial energies and references."""
+    serial, serial_refs = _engine_energies(tmp_path, "serial")
+    parallel, parallel_refs = _engine_energies(tmp_path, "multiprocessing")
+    assert np.allclose(parallel, serial, atol=1e-8)
+    _assert_references_close(serial_refs, parallel_refs)
+
+
 # Ray leaves log files of its helper processes open at shutdown, which the
 # suite's "error" warning filter would turn into a failure.
 @pytest.mark.filterwarnings("ignore")
@@ -446,3 +454,67 @@ def test_joblib_unordered_preserves_order_with_heterogeneous_frames(
     assert [row["frame"] for row in p_lines] == [0, 1, 2, 3]
     for left, right in zip(s_lines, p_lines, strict=True):
         assert np.isclose(left["energy"], right["energy"], atol=1e-6)
+
+
+@pytest.mark.parametrize("engine", ["dask", "dask-mpi"])
+def test_dask_and_dask_mpi_relax_match_serial_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+) -> None:
+    """Mocked dask / dask-mpi relaxation matches serial energies and refs."""
+    import arrayff.parallel as aff_par
+    from arrayff.parallel import SerialWorkerPool
+    import arrayff.parallel.registry as reg
+
+    captured: list[tuple[str, dict]] = []
+
+    def fake_get_worker_pool(
+        worker_factory,
+        *,
+        backend: str = "auto",
+        size: int | None = None,
+        **kwargs,
+    ) -> SerialWorkerPool:
+        del size
+        captured.append((backend, dict(kwargs)))
+        return SerialWorkerPool(worker_factory)
+
+    monkeypatch.setattr(reg, "dask_available", lambda: True)
+    monkeypatch.setattr(reg, "dask_mpi_available", lambda: True)
+    monkeypatch.setattr(aff_par, "get_worker_pool", fake_get_worker_pool)
+
+    serial, serial_refs = _engine_energies(tmp_path, "serial")
+    parallel, parallel_refs = _engine_energies(tmp_path, engine)
+    assert captured and captured[0][0] == engine
+    assert captured[0][1]["use_actors"] is True
+    assert np.allclose(parallel, serial, atol=1e-8)
+    _assert_references_close(serial_refs, parallel_refs)
+
+
+def test_mpi_relax_matches_serial_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mocked MPI SPMD relaxation matches serial energies and references."""
+    import contextlib
+    import arrayff.parallel as aff_par
+    from arrayff.parallel import SerialWorkerPool
+    import arrayff.parallel.registry as reg
+
+    @contextlib.contextmanager
+    def fake_mpi_pool_session(worker_factory, **kwargs):
+        del kwargs
+        with SerialWorkerPool(worker_factory) as pool:
+            yield pool
+
+    monkeypatch.setattr(reg, "mpi_available", lambda: True)
+    monkeypatch.setattr(aff_par, "is_mpi_driver", lambda: True)
+    monkeypatch.setattr(
+        aff_par, "MPIWorkerPoolSession", fake_mpi_pool_session
+    )
+
+    serial, serial_refs = _engine_energies(tmp_path, "serial")
+    parallel, parallel_refs = _engine_energies(tmp_path, "mpi")
+    assert np.allclose(parallel, serial, atol=1e-8)
+    _assert_references_close(serial_refs, parallel_refs)

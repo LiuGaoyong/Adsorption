@@ -167,7 +167,6 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/antlr-python-runtime-4.9.3-pyhd8ed1ab_1.tar.bz2
       - conda: https://conda.anaconda.org/conda-forge/noarch/anyio-4.14.1-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/argon2-cffi-25.1.0-pyhd8ed1ab_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/arrayff-0.2.0-pyhc364b38_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/arrow-1.4.0-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/ase-3.29.0-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/asttokens-3.0.1-pyhd8ed1ab_0.conda
@@ -339,6 +338,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/websocket-client-1.9.0-pyhd8ed1ab_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.0-pyhcf101f3_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/00/37/ae017222f267ccbefc88195ed0c47a53a596b658db7a00dcc336b7469fe1/arrayff-0.4.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0b/d7/2ac8f3ddaffbf46cce587631b8c76115e385815154e028722456c3fd3018/numpydantic-2.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0c/09/9e5abe76448ceb2cbb4c9608ac152b7fa1f4eadc6e29410358d5a4f3af66/array_api_extra-0.12.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/34/63/2a5d801dd93a07a04e68fa90dd6ea666c4137607600bc2f4cd341f6be1d0/lxml-6.2.1-cp312-cp312-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl
@@ -348,8 +348,8 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/60/3d/cf3383a6c4630f66f5316fa6ac6257964d3ce2246bdfc23627f6e39ce0e5/texttable-1.7.5-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/7d/da/dd2867c25adbb41563720f14b5fc895c98bf88be682a3faff4f7b3118d2a/igraph-1.0.0-cp39-abi3-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/86/df/b0898588ad7c1a1c1cb50dcf1afbac1b656ad1ce5373c895b49138b00894/bibtexparser-2.1.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/8b/72/966beb2d0188c7dd52188edb57612a10840d6d8da50555cf0dd04b3228ad/graphatoms-4.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/8f/5e/f1e1dd319e35e962a4e00b33150a8868b6329cc1d19fd533436ba5488f09/uncertainties-3.2.3-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/91/42/b9940422c28e5f20d7162b53b24790ab9cf74766fc2127cd274718b22e57/graphatoms-4.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/99/55/db07de81b5c630da5cbf5c7df646580ca26dfaefa593667fc6f2fe016d2e/tabulate-0.10.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ad/9f/4e6e0e177bd69425f7492dae3f45f49b657e435a38854ba3e42e7534cf23/spglib-2.8.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b8/0c/51f6841f1d84f404f92463fc2b1ba0da357ca1e3db6b7fbda26956c3b82a/ruamel_yaml-0.19.1-py3-none-any.whl
@@ -370,7 +370,6 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/anyio-4.14.1-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/appnope-0.1.4-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/argon2-cffi-25.1.0-pyhd8ed1ab_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/arrayff-0.2.0-pyhc364b38_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/arrow-1.4.0-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/ase-3.29.0-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/asttokens-3.0.1-pyhd8ed1ab_0.conda
@@ -669,6 +668,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstandard-0.25.0-py312h37e1c23_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.5.7-hbf9d68e_6.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/00/37/ae017222f267ccbefc88195ed0c47a53a596b658db7a00dcc336b7469fe1/arrayff-0.4.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0b/77/72079f7cdbce15378a5a615cb2ea6b9b6e94a6e5ad5ca6a1d9cc74693746/lxml-6.2.1-cp312-cp312-macosx_10_13_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/0b/d7/2ac8f3ddaffbf46cce587631b8c76115e385815154e028722456c3fd3018/numpydantic-2.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0c/09/9e5abe76448ceb2cbb4c9608ac152b7fa1f4eadc6e29410358d5a4f3af66/array_api_extra-0.12.0-py3-none-any.whl
@@ -680,8 +680,8 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/61/81/dc5814d61f8c956363e81bcaba61b4712a5d227324d40c766b3858160711/pyarrow-26.0.1-cp312-cp312-macosx_12_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/77/ac/fdbeda5e4333e2563740d9ea558dd9c97dddf0be335e55a3d5329c42f13b/pymatgen_core-2026.12.15-cp312-cp312-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/86/df/b0898588ad7c1a1c1cb50dcf1afbac1b656ad1ce5373c895b49138b00894/bibtexparser-2.1.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/8b/72/966beb2d0188c7dd52188edb57612a10840d6d8da50555cf0dd04b3228ad/graphatoms-4.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/8f/5e/f1e1dd319e35e962a4e00b33150a8868b6329cc1d19fd533436ba5488f09/uncertainties-3.2.3-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/91/42/b9940422c28e5f20d7162b53b24790ab9cf74766fc2127cd274718b22e57/graphatoms-4.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/98/17/ed65f84ed5ed6a1e06eb628611b4172e7480fc4ad92594856751a6363cac/orjson-3.13.0-cp312-cp312-macosx_10_15_x86_64.macosx_11_0_arm64.macosx_10_15_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/99/55/db07de81b5c630da5cbf5c7df646580ca26dfaefa593667fc6f2fe016d2e/tabulate-0.10.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b8/0c/51f6841f1d84f404f92463fc2b1ba0da357ca1e3db6b7fbda26956c3b82a/ruamel_yaml-0.19.1-py3-none-any.whl
@@ -845,7 +845,6 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/antlr-python-runtime-4.9.3-pyhd8ed1ab_1.tar.bz2
       - conda: https://conda.anaconda.org/conda-forge/noarch/anyio-4.14.1-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/argon2-cffi-25.1.0-pyhd8ed1ab_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/arrayff-0.2.0-pyhc364b38_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/arrow-1.4.0-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/ase-3.29.0-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/asttokens-3.0.1-pyhd8ed1ab_0.conda
@@ -1017,8 +1016,10 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/websocket-client-1.9.0-pyhd8ed1ab_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/zipp-4.1.0-pyhcf101f3_0.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/00/37/ae017222f267ccbefc88195ed0c47a53a596b658db7a00dcc336b7469fe1/arrayff-0.4.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0b/d7/2ac8f3ddaffbf46cce587631b8c76115e385815154e028722456c3fd3018/numpydantic-2.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0c/09/9e5abe76448ceb2cbb4c9608ac152b7fa1f4eadc6e29410358d5a4f3af66/array_api_extra-0.12.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/2d/6a/8a9ac7d5e2f7cf53c459bfef90ebc17a2f8cd54b665af96799d4c534840e/nodeenv-1.12.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/34/63/2a5d801dd93a07a04e68fa90dd6ea666c4137607600bc2f4cd341f6be1d0/lxml-6.2.1-cp312-cp312-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/49/17/d6ae0951abe29743525457936e37c50529eee9c9e6eaa67b9fc140c0812d/pymatgen_core-2026.12.15-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/4a/f0/0207ab3a15f86200f4fe798eb0f05eab0237380d8574b0d9f1ee107bc875/pymatgen-2026.10.24-py3-none-any.whl
@@ -1026,8 +1027,8 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/60/3d/cf3383a6c4630f66f5316fa6ac6257964d3ce2246bdfc23627f6e39ce0e5/texttable-1.7.5-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/7d/da/dd2867c25adbb41563720f14b5fc895c98bf88be682a3faff4f7b3118d2a/igraph-1.0.0-cp39-abi3-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/86/df/b0898588ad7c1a1c1cb50dcf1afbac1b656ad1ce5373c895b49138b00894/bibtexparser-2.1.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/8b/72/966beb2d0188c7dd52188edb57612a10840d6d8da50555cf0dd04b3228ad/graphatoms-4.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/8f/5e/f1e1dd319e35e962a4e00b33150a8868b6329cc1d19fd533436ba5488f09/uncertainties-3.2.3-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/91/42/b9940422c28e5f20d7162b53b24790ab9cf74766fc2127cd274718b22e57/graphatoms-4.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/99/55/db07de81b5c630da5cbf5c7df646580ca26dfaefa593667fc6f2fe016d2e/tabulate-0.10.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ad/9f/4e6e0e177bd69425f7492dae3f45f49b657e435a38854ba3e42e7534cf23/spglib-2.8.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/b8/0c/51f6841f1d84f404f92463fc2b1ba0da357ca1e3db6b7fbda26956c3b82a/ruamel_yaml-0.19.1-py3-none-any.whl
@@ -1036,6 +1037,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/cf/f7/3367feadd4ab56783b0971c9b7edfbdd68e0c70ce877949a5dd2117ed4a0/palettable-3.3.3-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d0/09/cab56a48b7e83609831c96f36658f9e30421877875071f2413eb591cf756/array_api_compat-1.16.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d3/79/e2fc9b1317b7a21e7bcd57eb035cac3fe72f47af3efe2ec3b4dea9a08a04/pyarrow-26.0.1-cp312-cp312-manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/d7/ba/18b6e682ead424ad24bcc134339ae5d1b931cd9ae260540592a058a91279/pyright-1.1.414-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/e7/06/3d67bd912ef337aa4856b466121d03f304aa1bb4d804f9298b6227cd227e/pylatexenc-2.11-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/ea/8c/bb07c368abbf4021c4cd01c12edb526e00090f7f750ff1b88da6e6b6c7a6/orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/f8/43/86c04582164c54476d4dae5c053af82ba70b975f5babbf183ae6e51159b9/plotly-7.2.0-py3-none-any.whl
@@ -1049,7 +1051,6 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/anyio-4.14.1-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/appnope-0.1.4-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/argon2-cffi-25.1.0-pyhd8ed1ab_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/arrayff-0.2.0-pyhc364b38_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/arrow-1.4.0-pyhcf101f3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/ase-3.29.0-pyhd8ed1ab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/asttokens-3.0.1-pyhd8ed1ab_0.conda
@@ -1348,10 +1349,12 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstandard-0.25.0-py312h37e1c23_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.5.7-hbf9d68e_6.conda
       - pypi: ./
+      - pypi: https://files.pythonhosted.org/packages/00/37/ae017222f267ccbefc88195ed0c47a53a596b658db7a00dcc336b7469fe1/arrayff-0.4.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0b/77/72079f7cdbce15378a5a615cb2ea6b9b6e94a6e5ad5ca6a1d9cc74693746/lxml-6.2.1-cp312-cp312-macosx_10_13_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/0b/d7/2ac8f3ddaffbf46cce587631b8c76115e385815154e028722456c3fd3018/numpydantic-2.0.1-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0c/09/9e5abe76448ceb2cbb4c9608ac152b7fa1f4eadc6e29410358d5a4f3af66/array_api_extra-0.12.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/0d/bc/6281ec7f9baaf71ee57c3b1748da2d3148d15d253e1a03006f204aa68ca5/igraph-1.0.0-cp39-abi3-macosx_11_0_arm64.whl
+      - pypi: https://files.pythonhosted.org/packages/2d/6a/8a9ac7d5e2f7cf53c459bfef90ebc17a2f8cd54b665af96799d4c534840e/nodeenv-1.12.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/4a/f0/0207ab3a15f86200f4fe798eb0f05eab0237380d8574b0d9f1ee107bc875/pymatgen-2026.10.24-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/5b/8f/e3666ee61653ad455b1416fbc3ba7ba66169329abaee6c283ffa751c9e5a/monty-2026.10.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/5e/3b/f05fc2d3718c51edc2917a680eba598cac6015cc14e2d91e29f873fca52d/spglib-2.8.0-cp312-cp312-macosx_11_0_arm64.whl
@@ -1359,8 +1362,8 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/61/81/dc5814d61f8c956363e81bcaba61b4712a5d227324d40c766b3858160711/pyarrow-26.0.1-cp312-cp312-macosx_12_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/77/ac/fdbeda5e4333e2563740d9ea558dd9c97dddf0be335e55a3d5329c42f13b/pymatgen_core-2026.12.15-cp312-cp312-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/86/df/b0898588ad7c1a1c1cb50dcf1afbac1b656ad1ce5373c895b49138b00894/bibtexparser-2.1.0-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/8b/72/966beb2d0188c7dd52188edb57612a10840d6d8da50555cf0dd04b3228ad/graphatoms-4.1.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/8f/5e/f1e1dd319e35e962a4e00b33150a8868b6329cc1d19fd533436ba5488f09/uncertainties-3.2.3-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/91/42/b9940422c28e5f20d7162b53b24790ab9cf74766fc2127cd274718b22e57/graphatoms-4.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/98/17/ed65f84ed5ed6a1e06eb628611b4172e7480fc4ad92594856751a6363cac/orjson-3.13.0-cp312-cp312-macosx_10_15_x86_64.macosx_11_0_arm64.macosx_10_15_universal2.whl
       - pypi: https://files.pythonhosted.org/packages/99/55/db07de81b5c630da5cbf5c7df646580ca26dfaefa593667fc6f2fe016d2e/tabulate-0.10.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b8/0c/51f6841f1d84f404f92463fc2b1ba0da357ca1e3db6b7fbda26956c3b82a/ruamel_yaml-0.19.1-py3-none-any.whl
@@ -1368,6 +1371,7 @@ environments:
       - pypi: https://files.pythonhosted.org/packages/c7/18/c86eb8e0202e32dd3df50d43d7ff9854f8e0603945ff398974c1d91ac1ef/tomli_w-1.2.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/cf/f7/3367feadd4ab56783b0971c9b7edfbdd68e0c70ce877949a5dd2117ed4a0/palettable-3.3.3-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/d0/09/cab56a48b7e83609831c96f36658f9e30421877875071f2413eb591cf756/array_api_compat-1.16.0-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/d7/ba/18b6e682ead424ad24bcc134339ae5d1b931cd9ae260540592a058a91279/pyright-1.1.414-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/e7/06/3d67bd912ef337aa4856b466121d03f304aa1bb4d804f9298b6227cd227e/pylatexenc-2.11-py2.py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/f8/43/86c04582164c54476d4dae5c053af82ba70b975f5babbf183ae6e51159b9/plotly-7.2.0-py3-none-any.whl
 packages:
@@ -3935,22 +3939,6 @@ packages:
   run_exports: {}
   size: 18715
   timestamp: 1749017288144
-- conda: https://conda.anaconda.org/conda-forge/noarch/arrayff-0.2.0-pyhc364b38_0.conda
-  sha256: 37aaee49ad776b93b0149483bf1cc3a43d335905e88d3bc810fb3cc8d8feabd2
-  md5: 307e67c60ccc4feea5f2694993224831
-  depends:
-  - python >=3.12
-  - ase >=3.20
-  - numpy >=1.20
-  - scipy >=1.10
-  - python
-  license: GPL-3.0-or-later
-  license_family: GPL
-  purls:
-  - pkg:pypi/arrayff?source=hash-mapping
-  run_exports: {}
-  size: 219343
-  timestamp: 1796512406123
 - conda: https://conda.anaconda.org/conda-forge/noarch/arrow-1.4.0-pyhcf101f3_0.conda
   sha256: 792da8131b1b53ff667bd6fc617ea9087b570305ccb9913deb36b8e12b3b5141
   md5: 85c4f19f377424eafc4ed7911b291642
@@ -8620,22 +8608,72 @@ packages:
   name: adsorption
   requires_dist:
   - ase
-  - arrayff>=0.2
+  - arrayff>=0.4.1
   - joblib
   - numpy
   - scipy
   - scikit-learn
   - typing-extensions
-  - graphatoms>=4.1.0
+  - graphatoms>=4.2.0
   - rdkit>=2025
   - hydra-core
   - pyyaml>=6
   - nequip>=0.17.0 ; extra == 'nequip'
   - python-docx>=1.1 ; extra == 'docs'
   - ray>=2.50 ; extra == 'ray'
+  - dask>=2024.1 ; extra == 'dask'
+  - distributed>=2024.1 ; extra == 'dask'
+  - dask-mpi>=2022.4 ; extra == 'dask-mpi'
+  - mpi4py>=3.1 ; extra == 'dask-mpi'
+  - dask>=2024.1 ; extra == 'dask-mpi'
+  - distributed>=2024.1 ; extra == 'dask-mpi'
+  - mpi4py>=3.1 ; extra == 'mpi'
   - acat>=2.0 ; extra == 'acat'
   - pymatgen>=2023.6 ; extra == 'pymatgen'
   requires_python: '>=3.12,<3.14'
+- pypi: https://files.pythonhosted.org/packages/00/37/ae017222f267ccbefc88195ed0c47a53a596b658db7a00dcc336b7469fe1/arrayff-0.4.1-py3-none-any.whl
+  name: arrayff
+  version: 0.4.1
+  sha256: 17817b6daac32ae613a163669ff4ba14a08b282f8639e0740ee46e910967c596
+  requires_dist:
+  - numpy
+  - ase>=3.23
+  - scipy>=1.6
+  - joblib>=1.3
+  - threadpoolctl>=3.2
+  - autograd>=1.6 ; extra == 'autograd'
+  - autoray>=0.6 ; extra == 'autoray'
+  - vesin ; extra == 'builders'
+  - matscipy ; extra == 'builders'
+  - pymatgen ; extra == 'builders'
+  - scikit-learn>=1.5 ; extra == 'builders'
+  - dask>=2024.1 ; extra == 'dask'
+  - distributed>=2024.1 ; extra == 'dask'
+  - dask-mpi>=2022.4 ; extra == 'dask-mpi'
+  - mpi4py>=3.1 ; extra == 'dask-mpi'
+  - dask>=2024.1 ; extra == 'dask-mpi'
+  - distributed>=2024.1 ; extra == 'dask-mpi'
+  - mkdocs>=1.6,<2.0 ; extra == 'docs'
+  - mkdocs-material>=9.5 ; extra == 'docs'
+  - mkdocs-static-i18n>=1.2 ; extra == 'docs'
+  - mkdocstrings[python]>=0.26 ; extra == 'docs'
+  - jax>=0.5 ; extra == 'jax'
+  - autoray>=0.6 ; extra == 'jax'
+  - mpi4py>=3.1 ; extra == 'mpi'
+  - nequip>=0.6 ; extra == 'nequip'
+  - torch>=2.3 ; extra == 'nequip'
+  - joblib>=1.3 ; extra == 'parallel'
+  - threadpoolctl>=3.2 ; extra == 'parallel'
+  - ray>=2.50 ; extra == 'ray'
+  - autograd>=1.6 ; extra == 'reaxff'
+  - autoray>=0.6 ; extra == 'reaxff'
+  - scikit-learn>=1.5 ; extra == 'sklearn'
+  - torch>=2.3 ; extra == 'torch'
+  - autoray>=0.6 ; extra == 'torch'
+  - autograd>=1.6 ; extra == 'uf3'
+  - autoray>=0.6 ; extra == 'uf3'
+  - pyyaml>=6.0 ; extra == 'yaml'
+  requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/0b/77/72079f7cdbce15378a5a615cb2ea6b9b6e94a6e5ad5ca6a1d9cc74693746/lxml-6.2.1-cp312-cp312-macosx_10_13_universal2.whl
   name: lxml
   version: 6.2.1
@@ -8700,6 +8738,14 @@ packages:
   - sphinx-gallery>=0.14.0 ; extra == 'doc'
   - pydoctor>=23.4.0 ; extra == 'doc'
   requires_python: '>=3.9'
+- pypi: https://files.pythonhosted.org/packages/2d/6a/8a9ac7d5e2f7cf53c459bfef90ebc17a2f8cd54b665af96799d4c534840e/nodeenv-1.12.0-py3-none-any.whl
+  name: nodeenv
+  version: 1.12.0
+  sha256: 80644d65c10cc2be12e3e4b54b3367ff288c7ad24ae75c2dcc65454fc7449d4d
+  requires_dist:
+  - certifi ; extra == 'certifi'
+  - shtab>=1.11 ; extra == 'completion'
+  requires_python: '>=3.10'
 - pypi: https://files.pythonhosted.org/packages/34/63/2a5d801dd93a07a04e68fa90dd6ea666c4137607600bc2f4cd341f6be1d0/lxml-6.2.1-cp312-cp312-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl
   name: lxml
   version: 6.2.1
@@ -8928,46 +8974,6 @@ packages:
   - pytest-cov ; extra == 'test'
   - jupyter ; extra == 'test'
   requires_python: '>=3.10'
-- pypi: https://files.pythonhosted.org/packages/8b/72/966beb2d0188c7dd52188edb57612a10840d6d8da50555cf0dd04b3228ad/graphatoms-4.1.0-py3-none-any.whl
-  name: graphatoms
-  version: 4.1.0
-  sha256: b8ecafe05afe81ebb27c9f0f7c45f0e5c3608904fa7c440d7334f37a839bc04b
-  requires_dist:
-  - ase>=3.28
-  - arrayff>=0.2
-  - pymatgen>2023.6
-  - rdkit>=2025
-  - numpy>=2,<3
-  - scipy>=1.10,<2
-  - array-api-compat>=1.10
-  - array-api-extra>=0.11
-  - pyarrow>=21
-  - pandas>=2
-  - igraph>=0.11
-  - numpydantic
-  - pydantic>=2.10
-  - annotated-types
-  - joblib
-  - tomli-w
-  - pyyaml>=6.0
-  - omegaconf>=2.1
-  - typing-extensions
-  - spglib>=2
-  - acat>=2.0 ; extra == 'acat'
-  - python-snappy>=0.7.3 ; extra == 'all'
-  - rustworkx>=0.15 ; extra == 'all'
-  - networkx>=3 ; extra == 'all'
-  - pynauty>=2.8 ; extra == 'all'
-  - acat>=2.0 ; extra == 'all'
-  - h5py>=3.16 ; extra == 'all'
-  - hydra-core>=1.1 ; extra == 'all'
-  - h5py>=3.16 ; extra == 'hdf5'
-  - hydra-core>=1.1 ; extra == 'hydra'
-  - pynauty>=2.8 ; extra == 'nauty'
-  - networkx>=3 ; extra == 'networkx'
-  - rustworkx>=0.15 ; extra == 'rustworkx'
-  - python-snappy>=0.7.3 ; extra == 'snappy'
-  requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/8f/5e/f1e1dd319e35e962a4e00b33150a8868b6329cc1d19fd533436ba5488f09/uncertainties-3.2.3-py3-none-any.whl
   name: uncertainties
   version: 3.2.3
@@ -8983,6 +8989,50 @@ packages:
   - python-docs-theme ; extra == 'doc'
   - uncertainties[arrays,doc,test] ; extra == 'all'
   requires_python: '>=3.8'
+- pypi: https://files.pythonhosted.org/packages/91/42/b9940422c28e5f20d7162b53b24790ab9cf74766fc2127cd274718b22e57/graphatoms-4.2.0-py3-none-any.whl
+  name: graphatoms
+  version: 4.2.0
+  sha256: a893c321d58490fcd3f8c1c5213dfdb23c152f93e813b0ba2a80ccd021510242
+  requires_dist:
+  - ase>=3.28
+  - pymatgen>2023.6
+  - rdkit>=2025
+  - numpy>=2,<3
+  - scipy>=1.10,<2
+  - array-api-compat>=1.10
+  - array-api-extra>=0.11
+  - pyarrow>=21
+  - igraph>=0.11
+  - numpydantic
+  - pydantic>=2.10
+  - annotated-types
+  - joblib
+  - tomli-w
+  - pyyaml>=6.0
+  - omegaconf>=2.1
+  - typing-extensions
+  - spglib>=2
+  - acat>=2.0 ; extra == 'acat'
+  - arrayff>=0.4.0 ; extra == 'all'
+  - python-snappy>=0.7.3 ; extra == 'all'
+  - rustworkx>=0.15 ; extra == 'all'
+  - networkx>=3 ; extra == 'all'
+  - pynauty>=2.8 ; extra == 'all'
+  - acat>=2.0 ; extra == 'all'
+  - h5py>=3.16 ; extra == 'all'
+  - hydra-core>=1.1 ; extra == 'all'
+  - arrayff>=0.4.0 ; extra == 'arrayff'
+  - mkdocs>=1.6,<2.0 ; extra == 'docs'
+  - mkdocs-material>=9.5 ; extra == 'docs'
+  - mkdocs-static-i18n>=1.2 ; extra == 'docs'
+  - mkdocstrings[python]>=0.26 ; extra == 'docs'
+  - h5py>=3.16 ; extra == 'hdf5'
+  - hydra-core>=1.1 ; extra == 'hydra'
+  - pynauty>=2.8 ; extra == 'nauty'
+  - networkx>=3 ; extra == 'networkx'
+  - rustworkx>=0.15 ; extra == 'rustworkx'
+  - python-snappy>=0.7.3 ; extra == 'snappy'
+  requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/98/17/ed65f84ed5ed6a1e06eb628611b4172e7480fc4ad92594856751a6363cac/orjson-3.13.0-cp312-cp312-macosx_10_15_x86_64.macosx_11_0_arm64.macosx_10_15_universal2.whl
   name: orjson
   version: 3.13.0
@@ -9061,6 +9111,18 @@ packages:
   version: 26.0.1
   sha256: c718bf97a92a6dea97fd1062c3b9f9e2e83cb9cc926e752289fa4ffff41738f9
   requires_python: '>=3.11'
+- pypi: https://files.pythonhosted.org/packages/d7/ba/18b6e682ead424ad24bcc134339ae5d1b931cd9ae260540592a058a91279/pyright-1.1.414-py3-none-any.whl
+  name: pyright
+  version: 1.1.414
+  sha256: 2a6b4b3298c9eec174c5ed83bd338de6eee82df2992f3e1930e6199d381be36f
+  requires_dist:
+  - nodeenv>=1.6.0
+  - typing-extensions>=4.1
+  - twine>=3.4.1 ; extra == 'dev'
+  - nodejs-wheel-binaries ; extra == 'nodejs'
+  - twine>=3.4.1 ; extra == 'all'
+  - nodejs-wheel-binaries ; extra == 'all'
+  requires_python: '>=3.7'
 - pypi: https://files.pythonhosted.org/packages/e7/06/3d67bd912ef337aa4856b466121d03f304aa1bb4d804f9298b6227cd227e/pylatexenc-2.11-py2.py3-none-any.whl
   name: pylatexenc
   version: '2.11'

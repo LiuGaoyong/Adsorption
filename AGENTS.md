@@ -36,9 +36,9 @@ Conventions for AI coding agents working in this repository.
 
 `adsorption` enumerates, screens, deduplicates and relaxes adsorption
 configurations on top of ASE. Python 3.12-3.13, build backend `uv_build`.
-Core dependencies: `arrayff>=0.2` (neighbour lists, Lennard-Jones, optimizers)
-and `graphatoms>=4.1.0` (graphs and systems, local adsorption keys, Array API,
-RDKit helpers).
+Core dependencies: `arrayff>=0.4.0` (neighbour lists, Lennard-Jones,
+optimizers, and multi-backend parallelism) and `graphatoms>=4.1.0` (graphs
+and systems, local adsorption keys, Array API, RDKit helpers).
 
 Sources live in `src/adsorption`, tests in `src/tests`:
 
@@ -93,10 +93,15 @@ Two pipelines:
   warnings are errors except `DeprecationWarning`). Add `-n auto` to run in
   parallel. Mark long-running tests with `@pytest.mark.slow`.
 - Keep changes minimal and reuse existing code. A change to `canonical_key`,
-  `bliss_key`, the minimum-image code or a filter verdict needs a regression
-  test that compares the new result with the old one.
+  `bliss_key`, the minimum-image code or a filter verdict needs a test
+  comparing the new result with the old one. Name test files and test
+  functions after the module or behavior under test, without specific version
+  numbers or `regression`/`regressions` wording.
 - For a performance change, run
   `uv run python benchmarks/bench_pipeline.py --out before.json` first and
   `--compare before.json` afterwards: all four fingerprints must read `same`;
   then read the ms/trial ratios of each stage.
-- Scratch reports and drafts go in `.xj-cursor/`; never commit them.
+- Keep scratch scripts, drafts, and benchmark reports out of version control:
+  prefer an external session scratch directory or `$TMPDIR`; if a scratch file
+  must live in the working tree, place it in `.scratch/` (ignored globally and
+  never committed).

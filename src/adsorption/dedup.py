@@ -115,6 +115,11 @@ def local_bliss_key(
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     include_hbonds: bool = True,
     hbond_min_angle: float | None = None,
+    distinguish_inter_adsorbate_hbond: bool = False,
+    detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
+    substrate_bonds: Literal["reference", "actual"] = "reference",
+    method: Literal["bliss", "nauty", "wl"] = "bliss",
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     bonds: BondRule | Mapping[str, Any] | None = None,
 ) -> str:
@@ -125,12 +130,15 @@ def local_bliss_key(
     key, while directly contacted substrate atoms retain their clean-substrate
     environment colors (3-hop Weisfeiler-Lehman rank and clean coordination by
     default). Optional typed hydrogen-bond virtual vertices distinguish
-    H-bonded versus non-H-bonded adsorption motifs.
+    H-bonded versus non-H-bonded adsorption motifs, and opt-in
+    ``distinguish_inter_adsorbate_hbond`` separates adsorbate-adsorbate
+    H-bonds from adsorbate-substrate H-bonds in co-adsorption complexes.
 
     Args:
         atoms: Full relaxed or placed complex.
         n_substrate: Number of leading substrate atoms. Defaults to
-            ``atoms.info["n_substrate"]`` or ``len(reference_substrate)``.
+            ``atoms.info["n_clean_substrate"]``, ``atoms.info["n_substrate"]``,
+            or ``len(reference_substrate)``.
         reference_substrate: Optional clean reference substrate (:class:`Atoms`
             or ``graphatoms.SubstrateReference``) whose bond topology defines
             immutable substrate environment colors.
@@ -142,6 +150,14 @@ def local_bliss_key(
             ``[1.25, 2.20]`` Angstrom.
         hbond_min_angle: Optional minimum ``D-H...A`` angle in degrees for
             hydrogen bonds.
+        distinguish_inter_adsorbate_hbond: Use distinct virtual vertex colors
+            for adsorbate-adsorbate vs adsorbate-substrate H-bonds.
+        detect_reconstruction: Detect substrate reconstruction against
+            ``reference_substrate`` when computing the motif.
+        reconstruction_disp_threshold: Displacement threshold (Angstrom) for
+            reconstruction detection.
+        substrate_bonds: ``"reference"`` or ``"actual"`` substrate topology.
+        method: ``"bliss"`` (default), ``"nauty"``, or ``"wl"``.
         pair_overrides: Optional element-pair covalent cutoff overrides.
         bonds: Bond perception rule, as graphatoms' ``parse_bonds``.
 
@@ -159,7 +175,9 @@ def local_bliss_key(
     )
     resolved_n = n_substrate
     if resolved_n is None:
-        info_n = atoms.info.get("n_substrate")
+        info_n = atoms.info.get(
+            "n_clean_substrate", atoms.info.get("n_substrate")
+        )
         if isinstance(info_n, (int, np.integer)):
             resolved_n = int(info_n)
         elif ref is not None:
@@ -169,17 +187,22 @@ def local_bliss_key(
             "n_substrate must be provided in (0, len(atoms)), got "
             f"{resolved_n!r} for len(atoms)={len(atoms)}."
         )
-    return local_adsorption_key(
+    key = local_adsorption_key(
         atoms,
         is_adsorbate=int(resolved_n),
         reference=ref,
         substrate_color=substrate_color,
         include_hbonds=include_hbonds,
         hbond_min_angle=hbond_min_angle,
+        distinguish_inter_adsorbate_hbond=distinguish_inter_adsorbate_hbond,
+        detect_reconstruction=detect_reconstruction,
+        reconstruction_disp_threshold=reconstruction_disp_threshold,
+        substrate_bonds=substrate_bonds,
         pair_overrides=pair_overrides,
-        method="bliss",
+        method=method,
         parse_bonds=rule.to_parse_bonds(),
     )
+    return str(key)
 
 
 def bliss_key(
@@ -188,6 +211,8 @@ def bliss_key(
     resolution: float = 0.1,
     n_substrate: int | None = None,
     bonds: BondRule | Mapping[str, Any] | None = None,
+    distance_mode: Literal["star", "edge"] = "star",
+    method: Literal["bliss", "bliss_sparse", "nauty"] = "bliss",
 ) -> str:
     """Return the graphatoms bliss key decorated with the bond lengths.
 
@@ -203,27 +228,24 @@ def bliss_key(
         n_substrate: Number of leading substrate atoms. Pass it only when
             the substrate is the same rigid block in many structures (placed
             trials); its bonds are then cached. The key does not change.
-        bonds: How bonds are perceived, as graphatoms' ``parse_bonds``:
-            ``None`` (raw covalent-radius rule), ``{"method": "raw", "cfg":
-            {"plus_factor": ..., "multiply_factor": ...}}`` or
-            ``{"method": "pymatgen", "cfg": {"_target_":
-            "pymatgen.analysis.local_env.JmolNN", ...}}``.
+        bonds: How bonds are perceived, as graphatoms' ``parse_bonds``.
+        distance_mode: ``"star"`` (default) or ``"edge"``.
+        method: ``"bliss"`` (default), ``"bliss_sparse"``, or ``"nauty"``.
 
     Returns:
         str: The key.
-
-    Raises:
-        RuntimeError: From graphatoms when a periodic cell is so small that an
-            atom bonds to its own image (e.g. a one-atom bulk cell); use the
-            ``"bondlist"`` method for such cells. Also when the pymatgen
-            strategy does not support the periodicity of the structure.
     """
     if not np.isfinite(resolution) or resolution <= 0.0:
         raise ValueError(f"resolution must be positive, got {resolution}.")
     digits = max(0, int(round(-np.log10(resolution))))
-    # Same key as graphatoms' System.from_ase(...).get_canonical_key("bliss",
-    # distance_digits=digits), computed on plain arrays (see _bliss.py).
-    return fast_bliss_key(atoms, digits, n_substrate=n_substrate, bonds=bonds)
+    return fast_bliss_key(
+        atoms,
+        digits,
+        n_substrate=n_substrate,
+        bonds=bonds,
+        distance_mode=distance_mode,
+        method=method,
+    )
 
 
 class TrialDeduplicator:
@@ -382,6 +404,12 @@ class BasinDeduplicator:
         substrate_color: Literal["wl", "cn", "element"] = "wl",
         include_hbonds: bool = True,
         hbond_min_angle: float | None = None,
+        distinguish_inter_adsorbate_hbond: bool = False,
+        detect_reconstruction: bool = False,
+        substrate_bonds: Literal["reference", "actual"] = "reference",
+        distance_mode: Literal["star", "edge"] = "star",
+        bliss_method: Literal["bliss", "bliss_sparse", "nauty"] = "bliss",
+        local_method: Literal["bliss", "nauty", "wl"] = "bliss",
         pair_overrides: Mapping[tuple[int, int], float] | None = None,
         tau_f: float | None = 0.08,
     ) -> None:
@@ -410,6 +438,18 @@ class BasinDeduplicator:
                 hydrogen-bond vertices.
             hbond_min_angle: Optional minimum ``D-H...A`` angle in degrees for
                 hydrogen bonds when ``method="local_bliss"``.
+            distinguish_inter_adsorbate_hbond: Distinguish inter-adsorbate from
+                adsorbate-substrate hydrogen bonds in ``method="local_bliss"``.
+            detect_reconstruction: Detect substrate reconstruction against
+                ``reference_substrate`` when ``method="local_bliss"``.
+            substrate_bonds: ``"reference"`` or ``"actual"`` substrate topology
+                for ``method="local_bliss"``.
+            distance_mode: ``"star"`` (default) or ``"edge"`` distance mode for
+                ``method="bliss"``.
+            bliss_method: ``"bliss"``, ``"bliss_sparse"``, or ``"nauty"``
+                backend for ``method="bliss"``.
+            local_method: ``"bliss"``, ``"nauty"``, or ``"wl"`` backend for
+                ``method="local_bliss"``.
             pair_overrides: Optional element-pair covalent cutoff overrides
                 for ``method="local_bliss"``.
             tau_f: Intra-motif continuous local distance-fingerprint tolerance
@@ -470,6 +510,16 @@ class BasinDeduplicator:
             self.reference_substrate = reference_substrate
         self.substrate_color: Literal["wl", "cn", "element"] = substrate_color
         self.include_hbonds = bool(include_hbonds)
+        self.distinguish_inter_adsorbate_hbond = bool(
+            distinguish_inter_adsorbate_hbond
+        )
+        self.detect_reconstruction = bool(detect_reconstruction)
+        self.substrate_bonds: Literal["reference", "actual"] = substrate_bonds
+        self.distance_mode: Literal["star", "edge"] = distance_mode
+        self.bliss_method: Literal["bliss", "bliss_sparse", "nauty"] = (
+            bliss_method
+        )
+        self.local_method: Literal["bliss", "nauty", "wl"] = local_method
         self.tau_f = None if tau_f is None else float(tau_f)
         self._basins: dict[str, list[float]] = {}
         self._fingerprints: dict[str, list[np.ndarray | None]] = {}
@@ -509,16 +559,22 @@ class BasinDeduplicator:
 
     def _resolve_n_substrate(self, atoms: Atoms, trial: Trial) -> int | None:
         """Resolve ``n_substrate`` from trial metadata, atoms.info, or ref."""
+        n_clean = trial.meta.get("n_clean_substrate")
+        if isinstance(n_clean, (int, np.integer)):
+            return int(n_clean)
         n_sub = trial.meta.get("n_substrate")
         if isinstance(n_sub, (int, np.integer)):
             return int(n_sub)
-        info_n = atoms.info.get("n_substrate")
+        info_n = atoms.info.get(
+            "n_clean_substrate", atoms.info.get("n_substrate")
+        )
         if isinstance(info_n, (int, np.integer)):
             return int(info_n)
         if isinstance(self.reference_substrate, Atoms):
             return len(self.reference_substrate)
-        if hasattr(self.reference_substrate, "numbers"):
-            return len(self.reference_substrate.numbers)
+        ref = self.reference_substrate
+        if ref is not None and hasattr(ref, "numbers"):
+            return len(ref.numbers)
         return None
 
     def _key(self, atoms: Atoms, trial: Trial) -> str:
@@ -531,13 +587,21 @@ class BasinDeduplicator:
                 substrate_color=self.substrate_color,
                 include_hbonds=self.include_hbonds,
                 hbond_min_angle=self.hbond_min_angle,
+                distinguish_inter_adsorbate_hbond=(
+                    self.distinguish_inter_adsorbate_hbond
+                ),
+                detect_reconstruction=self.detect_reconstruction,
+                substrate_bonds=self.substrate_bonds,
+                method=self.local_method,
                 pair_overrides=self.pair_overrides,
                 bonds=self.bonds,
             )
         if self.method == "bliss":
             # The substrate cache is keyed on the exact substrate bytes, so a
             # relaxed (moved) substrate simply misses it.
-            n_substrate = trial.meta.get("n_substrate")
+            n_substrate = trial.meta.get(
+                "n_clean_substrate", trial.meta.get("n_substrate")
+            )
             if not isinstance(n_substrate, int):
                 n_substrate = None
             return bliss_key(
@@ -545,6 +609,8 @@ class BasinDeduplicator:
                 resolution=self.resolution,
                 n_substrate=n_substrate,
                 bonds=self.bonds,
+                distance_mode=self.distance_mode,
+                method=self.bliss_method,
             )
         n_substrate = trial.meta.get("n_substrate")
         if isinstance(n_substrate, (int, np.integer)) and not isinstance(

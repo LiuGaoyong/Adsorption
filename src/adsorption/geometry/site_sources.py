@@ -60,6 +60,7 @@ __all__ = [
     "SiteSource",
     "SiteSpec",
     "TopLayerSites",
+    "WardSiteSelection",
 ]
 
 
@@ -366,39 +367,63 @@ class SiteSelection:
         }
 
 
-def _graphatoms_system(atoms: Atoms) -> Any:
+def _graphatoms_system(
+    atoms: Atoms,
+    *,
+    is_adsorbate: np.ndarray | None = None,
+) -> Any:
     """Return a GraphAtoms System with the atom tags analysed."""
     from graphatoms.system.system import System  # noqa: PLC0415
 
-    return System.from_ase(atoms, parse_atoms_is_outer_or_not=True)
+    return System.from_ase(
+        atoms,
+        is_adsorbate=is_adsorbate,
+        parse_atoms_is_outer_or_not=True,
+    )
 
 
 def _unique_cores(
     system: System,
     max_ncore: int,
-    reduce_method: Literal["wl", "bliss"] = "wl",
+    reduce_method: Literal["wl", "bliss"] = "bliss",
     active: np.ndarray | None = None,
+    *,
+    exclude_adsorbate_atoms: bool = False,
+    respect_tags: bool = False,
 ) -> tuple[list[tuple[int, ...]], list[int]]:
     """Return symmetry-unique site cores and their orbit multiplicities."""
-    masks, counts, _ = system.get_site_core(
+    idx_rows, counts, _ = system.get_site_core_idx(
         max_ncore=int(max_ncore),
         active=active,
         reduce_method=reduce_method,
         return_orbits=True,
+        exclude_adsorbate_atoms=bool(exclude_adsorbate_atoms),
+        respect_tags=bool(respect_tags),
     )
-    matrix = np.atleast_2d(np.asarray(masks, dtype=bool))
-    if matrix.size == 0:
+    arr = np.asarray(idx_rows, dtype=int)
+    if arr.size == 0:
         return [], []
-    cores = [
-        tuple(int(index) for index in np.flatnonzero(mask)) for mask in matrix
-    ]
-    multiplicities = [int(c) for c in np.asarray(counts, dtype=int)]
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    cores: list[tuple[int, ...]] = []
+    for row in arr:
+        valid = row[row >= 0]
+        if valid.size:
+            cores.append(tuple(sorted(int(v) for v in valid.tolist())))
+    multiplicities = [int(c) for c in np.asarray(counts, dtype=int).ravel()]
     return cores, multiplicities
 
 
-def _all_cores(system: System, max_ncore: int) -> list[tuple[int, ...]]:
+def _all_cores(
+    system: System,
+    max_ncore: int,
+    *,
+    exclude_adsorbate_atoms: bool = False,
+) -> list[tuple[int, ...]]:
     """Return every outer site core without the GraphAtoms hash reduction."""
-    outer = np.asarray(system.is_outer, dtype=bool)
+    outer = np.asarray(system.is_outer, dtype=bool).copy()
+    if exclude_adsorbate_atoms and system.is_adsorbate is not None:
+        outer &= ~np.asarray(system.is_adsorbate, dtype=bool)
     cores: set[tuple[int, ...]] = {
         (int(index),) for index in np.flatnonzero(outer)
     }
@@ -411,9 +436,18 @@ def _all_cores(system: System, max_ncore: int) -> list[tuple[int, ...]]:
             if outer[first] and outer[second]:
                 cores.add(tuple(sorted((int(first), int(second)))))
     if max_ncore >= 3:
+        ncore_lit: Literal[3, 4, 5, 6]
+        if max_ncore == 3:
+            ncore_lit = 3
+        elif max_ncore == 4:
+            ncore_lit = 4
+        elif max_ncore == 5:
+            ncore_lit = 5
+        else:
+            ncore_lit = 6
         cycles = system.get_chordless_cycles(
             batch_nbr_order=0,
-            max_ncore=int(max_ncore),
+            max_ncore=ncore_lit,
             batch=outer,
         )
         for mask in np.atleast_2d(np.asarray(cycles, dtype=bool)):
@@ -424,32 +458,265 @@ def _all_cores(system: System, max_ncore: int) -> list[tuple[int, ...]]:
 
 
 @dataclass(frozen=True)
+class WardSiteSelection:
+    """Element-aware hierarchical Ward clustering over candidate sites.
+
+    Groups geometrically and chemically similar adsorption sites on
+    amorphous, stepped, or alloyed substrates and keeps one medoid
+    representative per cluster while accumulating the merged orbit
+    multiplicity onto :attr:`SiteSpec.multiplicity`.
+
+    Attributes:
+        n_clusters: Target number of representative sites per partition (or
+            overall when ``element_aware=False``). Mutually exclusive with
+            ``distance_threshold`` unless both are ``None``.
+        distance_threshold: Ward linkage merge threshold on standardized
+            local site descriptors.
+        per_core: Optional per-core-size target cluster count, e.g.
+            ``{1: 4, 2: 6, 3: 6}``.
+        element_aware: Partition sites by ``(core_size, core_elements)``
+            before clustering so chemically distinct sites never merge.
+        max_sites: Optional final cap after clustering.
+    """
+
+    n_clusters: int | None = None
+    distance_threshold: float | None = None
+    per_core: Mapping[int, int] | None = None
+    element_aware: bool = True
+    max_sites: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate clustering parameters."""
+        if self.n_clusters is not None and int(self.n_clusters) < 1:
+            raise ValueError(
+                f"n_clusters must be positive, got {self.n_clusters}."
+            )
+        if self.distance_threshold is not None and (
+            not np.isfinite(self.distance_threshold)
+            or float(self.distance_threshold) < 0.0
+        ):
+            raise ValueError(
+                "distance_threshold must be non-negative, got "
+                f"{self.distance_threshold}."
+            )
+        if self.max_sites is not None and int(self.max_sites) < 1:
+            raise ValueError(
+                f"max_sites must be positive, got {self.max_sites}."
+            )
+        if self.per_core is not None:
+            norm = {int(k): int(v) for k, v in self.per_core.items()}
+            if any(v < 0 for v in norm.values()):
+                raise ValueError("per_core caps must be non-negative.")
+            object.__setattr__(self, "per_core", norm)
+
+    @staticmethod
+    def _site_features(
+        specs: Sequence[SiteSpec],
+        all_elements: Sequence[int],
+    ) -> np.ndarray:
+        """Build a standardized local geometric + elemental descriptor."""
+        elem_idx = {z: i for i, z in enumerate(all_elements)}
+        n_el = len(all_elements)
+        rows: list[np.ndarray] = []
+        for spec in specs:
+            geom = spec.geometry
+            core_pos = np.asarray(geom.core_positions, dtype=float)
+            nbr_pos = np.asarray(geom.neighbor_positions, dtype=float)
+            center = np.asarray(geom.center, dtype=float)
+            core_d = np.linalg.norm(
+                displacements_mic(core_pos - center, geom.cell, geom.pbc),
+                axis=1,
+            )
+            nbr_d = np.linalg.norm(
+                displacements_mic(nbr_pos - center, geom.cell, geom.pbc),
+                axis=1,
+            )
+            core_hist = np.zeros(n_el, dtype=float)
+            for z in np.asarray(geom.core_numbers, dtype=int).tolist():
+                if z in elem_idx:
+                    core_hist[elem_idx[z]] += 1.0
+            core_hist /= max(1, len(geom.core_numbers))
+            shell_hist = np.zeros(n_el, dtype=float)
+            for z in np.asarray(geom.neighbor_numbers, dtype=int).tolist():
+                if z in elem_idx:
+                    shell_hist[elem_idx[z]] += 1.0
+            shell_hist /= max(1, len(geom.neighbor_numbers))
+            summary = np.array(
+                [
+                    float(geom.core_size),
+                    float(len(geom.neighbor_indices)),
+                    float(core_d.mean()) if core_d.size else 0.0,
+                    float(core_d.max()) if core_d.size else 0.0,
+                    float(nbr_d.min()) if nbr_d.size else 0.0,
+                    float(nbr_d.mean()) if nbr_d.size else 0.0,
+                    float(nbr_d.std()) if nbr_d.size else 0.0,
+                ],
+                dtype=float,
+            )
+            rows.append(np.concatenate([summary, core_hist, shell_hist]))
+        mat = np.vstack(rows)
+        scale = mat.std(axis=0)
+        scale = np.where(scale > 1e-12, scale, 1.0)
+        return (mat - mat.mean(axis=0)) / scale
+
+    def select_specs(
+        self,
+        specs: Sequence[SiteSpec],
+    ) -> tuple[SiteSpec, ...]:
+        """Cluster ``specs`` and return medoid representatives with weights."""
+        if len(specs) <= 1:
+            return tuple(specs)
+        from scipy.cluster.hierarchy import fcluster, linkage  # noqa: PLC0415
+
+        all_elements = sorted(
+            {
+                int(z)
+                for spec in specs
+                for z in (
+                    list(spec.geometry.core_numbers)
+                    + list(spec.geometry.neighbor_numbers)
+                )
+            }
+        )
+        feats = self._site_features(specs, all_elements)
+
+        buckets: dict[tuple[Any, ...], list[int]] = {}
+        for idx, spec in enumerate(specs):
+            size = int(spec.geometry.core_size)
+            if self.element_aware:
+                el_key = tuple(
+                    sorted(int(z) for z in spec.geometry.core_numbers)
+                )
+                bkey: tuple[Any, ...] = (size, el_key)
+            else:
+                bkey = (size,) if self.per_core is not None else (0,)
+            buckets.setdefault(bkey, []).append(idx)
+
+        selected: list[SiteSpec] = []
+        for bkey in sorted(buckets):
+            members = buckets[bkey]
+            core_size = int(specs[members[0]].geometry.core_size)
+            if self.per_core is not None:
+                cap = int(self.per_core.get(core_size, 0))
+                if cap <= 0:
+                    continue
+                target_k: int | None = cap
+            else:
+                target_k = self.n_clusters
+
+            if len(members) == 1:
+                selected.append(specs[members[0]])
+                continue
+
+            sub_feats = feats[members]
+            if target_k is not None and len(members) <= target_k:
+                selected.extend(specs[i] for i in members)
+                continue
+
+            z_mat = linkage(sub_feats, method="ward")
+            if self.distance_threshold is not None:
+                labels = fcluster(
+                    z_mat,
+                    t=float(self.distance_threshold),
+                    criterion="distance",
+                )
+            else:
+                k = max(1, int(target_k or len(members)))
+                labels = fcluster(z_mat, t=k, criterion="maxclust")
+
+            for cid in sorted(set(int(v) for v in labels.tolist())):
+                c_local = [
+                    pos
+                    for pos, lab in enumerate(labels.tolist())
+                    if int(lab) == cid
+                ]
+                c_global = [members[pos] for pos in c_local]
+                # Pick medoid closest to cluster centroid in feature space.
+                centroid = sub_feats[c_local].mean(axis=0)
+                dists = np.linalg.norm(
+                    sub_feats[c_local] - centroid[None, :], axis=1
+                )
+                med_idx = c_global[int(np.argmin(dists))]
+                total_mult = sum(int(specs[i].multiplicity) for i in c_global)
+                rep = specs[med_idx]
+                selected.append(
+                    SiteSpec(
+                        geometry=rep.geometry,
+                        sampling=rep.sampling,
+                        multiplicity=total_mult,
+                    )
+                )
+
+        selected.sort(
+            key=lambda s: (
+                int(s.geometry.core_size),
+                tuple(int(i) for i in s.geometry.core_indices),
+            )
+        )
+        if self.max_sites is not None:
+            selected = selected[: int(self.max_sites)]
+        return tuple(selected)
+
+    def signature(self) -> Mapping[str, Any]:
+        """Return a JSON-serialisable description of the Ward selection."""
+        return {
+            "kind": "ward",
+            "n_clusters": self.n_clusters,
+            "distance_threshold": self.distance_threshold,
+            "per_core": (
+                None
+                if self.per_core is None
+                else {int(k): int(v) for k, v in self.per_core.items()}
+            ),
+            "element_aware": bool(self.element_aware),
+            "max_sites": self.max_sites,
+        }
+
+
+@dataclass(frozen=True)
 class GraphAtomsSites(SiteSource):
     """Enumerate site cores from the substrate bond graph with GraphAtoms.
 
-    With ``unique=True`` the cores are reduced to Weisfeiler-Lehman unique
-    sites (one representative per local symmetry class). With
-    ``unique=False`` every outer 1-, 2- and 3-core site is returned.
+    With ``unique=True`` the cores are reduced to exact BLISS graph-automorphism
+    orbits by default (``reduce_method="bliss"``), or Weisfeiler-Lehman classes
+    (``reduce_method="wl"``).  When ``exclude_adsorbate_atoms=True`` and
+    adsorbate atoms are flagged (via ``is_adsorbate`` or
+    ``substrate.info["n_substrate"]``), pre-adsorbed species break surface
+    symmetry while being excluded from candidate site cores.
 
     Attributes:
         max_ncore: Largest core size to enumerate (1 to 6).
-        unique: Whether to keep one representative per WL hash class.
-        selection: Deterministic cap per core size and in total.
+        unique: Whether to keep one representative per symmetry class.
+        selection: Deterministic cap per core size and in total, or a
+            :class:`WardSiteSelection` clustering selector.
         use_graph_shell: Use the GraphAtoms neighbour lookup for the shell.
         scale: Direction-sphere scale factor, or ``None`` for the default.
         skin: Steric margin in Angstrom, or ``None`` for the default.
         sampling: Optional sampling override applied to every site.
+        reduce_method: Symmetry reduction method (``"bliss"`` default or
+            ``"wl"``).
+        active: Optional per-atom boolean mask restricting candidate cores.
+        exclude_adsorbate_atoms: Exclude adsorbate atoms from site cores while
+            keeping them in the symmetry-breaking graph.
+        respect_tags: Distinguish atoms by GraphAtoms tags during BLISS orbit
+            reduction (automatically enabled when ``exclude_adsorbate_atoms``
+            is ``True``).
     """
 
     max_ncore: int = 3
     unique: bool = True
-    selection: SiteSelection = field(default_factory=SiteSelection)
+    selection: SiteSelection | WardSiteSelection = field(
+        default_factory=SiteSelection
+    )
     use_graph_shell: bool = False
     scale: float | None = None
     skin: float | None = None
     sampling: SamplingLike | None = None
-    reduce_method: Literal["wl", "bliss"] = "wl"
+    reduce_method: Literal["wl", "bliss"] = "bliss"
     active: tuple[bool, ...] | None = None
+    exclude_adsorbate_atoms: bool = False
+    respect_tags: bool = False
+    is_adsorbate: tuple[bool, ...] | None = None
 
     def __post_init__(self) -> None:
         """Validate the core size, symmetry reduction, and active mask."""
@@ -468,6 +735,12 @@ class GraphAtomsSites(SiteSource):
                 "active",
                 tuple(bool(flag) for flag in self.active),
             )
+        if self.is_adsorbate is not None:
+            object.__setattr__(
+                self,
+                "is_adsorbate",
+                tuple(bool(flag) for flag in self.is_adsorbate),
+            )
 
     def resolve(self, substrate: Atoms) -> ResolvedSites:
         """Enumerate and select the GraphAtoms sites.
@@ -481,11 +754,27 @@ class GraphAtomsSites(SiteSource):
         Raises:
             ValueError: If the selection removes every site.
         """
-        system = _graphatoms_system(substrate)
+        ads_arr: np.ndarray | None = None
+        if self.is_adsorbate is not None:
+            ads_arr = np.asarray(self.is_adsorbate, dtype=bool)
+        elif self.exclude_adsorbate_atoms:
+            info_n = substrate.info.get(
+                "n_clean_substrate", substrate.info.get("n_substrate")
+            )
+            if isinstance(info_n, (int, np.integer)) and 0 < int(info_n) < len(
+                substrate
+            ):
+                ads_arr = np.zeros(len(substrate), dtype=bool)
+                ads_arr[int(info_n) :] = True
+        system = _graphatoms_system(substrate, is_adsorbate=ads_arr)
         active_arr = (
             None
             if self.active is None
             else np.asarray(self.active, dtype=bool)
+        )
+        eff_respect_tags = bool(
+            self.respect_tags
+            or (self.exclude_adsorbate_atoms and ads_arr is not None)
         )
         if self.unique:
             cores, mults = _unique_cores(
@@ -493,10 +782,16 @@ class GraphAtomsSites(SiteSource):
                 int(self.max_ncore),
                 reduce_method=self.reduce_method,
                 active=active_arr,
+                exclude_adsorbate_atoms=bool(self.exclude_adsorbate_atoms),
+                respect_tags=eff_respect_tags,
             )
             mult_by_core = dict(zip(cores, mults, strict=True))
         else:
-            cores = _all_cores(system, int(self.max_ncore))
+            cores = _all_cores(
+                system,
+                int(self.max_ncore),
+                exclude_adsorbate_atoms=bool(self.exclude_adsorbate_atoms),
+            )
             if active_arr is not None:
                 cores = [
                     core
@@ -504,11 +799,12 @@ class GraphAtomsSites(SiteSource):
                     if all(active_arr[idx] for idx in core)
                 ]
             mult_by_core = {}
-        cores = self.selection.apply(cores)
+        if isinstance(self.selection, SiteSelection):
+            cores = list(self.selection.apply(cores))
         if len(cores) == 0:
             raise ValueError("SiteSelection removed every GraphAtoms site.")
         origin = system if self.use_graph_shell else None
-        specs = tuple(
+        specs_tuple: tuple[SiteSpec, ...] = tuple(
             SiteSpec(
                 build_site(
                     substrate,
@@ -522,19 +818,28 @@ class GraphAtomsSites(SiteSource):
             )
             for core in cores
         )
+        if isinstance(self.selection, WardSiteSelection):
+            specs_tuple = self.selection.select_specs(specs_tuple)
+            if len(specs_tuple) == 0:
+                raise ValueError(
+                    "WardSiteSelection removed every GraphAtoms site."
+                )
         policy: dict[str, Any] = {
             "kind": "graphatoms",
-            "n": len(specs),
+            "n": len(specs_tuple),
             "max_ncore": int(self.max_ncore),
             "unique": bool(self.unique),
+            "reduce_method": self.reduce_method,
             "use_graph_shell": bool(self.use_graph_shell),
             "selection": dict(self.selection.signature()),
             "scale": self.scale,
             "skin": self.skin,
         }
-        if self.reduce_method != "wl":
-            policy["reduce_method"] = self.reduce_method
-        return ResolvedSites(specs, policy)
+        if self.exclude_adsorbate_atoms:
+            policy["exclude_adsorbate_atoms"] = True
+        if eff_respect_tags:
+            policy["respect_tags"] = True
+        return ResolvedSites(specs_tuple, policy)
 
 
 def _environment_key(site: SiteGeometry, substrate: Atoms) -> str:

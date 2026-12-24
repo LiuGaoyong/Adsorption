@@ -265,8 +265,10 @@ def fast_bliss_key(
     *,
     n_substrate: int | None = None,
     bonds: BondRule | Mapping[str, Any] | None = None,
+    distance_mode: Literal["star", "edge"] = "star",
+    method: Literal["bliss", "bliss_sparse", "nauty"] = "bliss",
 ) -> str:
-    """Return the graphatoms bliss key of ``atoms`` via v4.1.0 fast kernels.
+    """Return the graphatoms bliss key of ``atoms`` via v4.2+ fast kernels.
 
     Args:
         atoms: The structure.
@@ -279,11 +281,11 @@ def fast_bliss_key(
             substrate bonds are not recomputed.
         bonds: The bond rule, as graphatoms' ``parse_bonds``; ``None`` is
             the default raw rule. See :meth:`BondRule.from_config`.
+        distance_mode: ``"star"`` (default) or ``"edge"`` distance hashing.
+        method: ``"bliss"`` (default), ``"bliss_sparse"``, or ``"nauty"``.
 
     Returns:
-        str: The same string as
-        ``System.from_ase(atoms, parse_bonds=bonds, parse_bond_distance=...).
-        get_canonical_key("bliss", distance_digits=digits)``.
+        str: Canonical BLISS key matching ``graphatoms``.
 
     Raises:
         RuntimeError: If an atom bonds to its own periodic image, or the
@@ -306,7 +308,9 @@ def fast_bliss_key(
                 reference=ref,
                 is_adsorbate=int(n_substrate),
                 distance_digits=dist_digits,
+                distance_mode=distance_mode,
                 parse_bonds=parse_bonds,
+                method=method,
             )
 
     from graphatoms import System  # noqa: PLC0415
@@ -317,5 +321,7 @@ def fast_bliss_key(
         parse_bond_distance=dist_digits is not None,
     )
     if dist_digits is None or system.pair is None or len(system.pair) == 0:
-        return system.get_canonical_key("bliss")
-    return system.get_canonical_key("bliss", distance_digits=dist_digits)
+        return system.get_canonical_key(method)
+    return system.get_canonical_key(
+        method, distance_digits=dist_digits, distance_mode=distance_mode
+    )

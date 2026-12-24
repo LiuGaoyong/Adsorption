@@ -94,6 +94,8 @@ def fingerprint(
     *,
     r_cut: float = 6.0,
     length: int = 32,
+    include_substrate_shell: bool = False,
+    shell_cut: float | None = None,
 ) -> np.ndarray:
     """Return the distance fingerprint of one adsorption structure.
 
@@ -105,6 +107,12 @@ def fingerprint(
         n_substrate: Number of substrate atoms.
         r_cut: Clamping distance in Angstrom.
         length: Number of distances kept per element pair.
+        include_substrate_shell: Also include sorted pairwise distances among
+            substrate atoms within ``shell_cut`` (defaults to ``r_cut``) of
+            any adsorbate atom so local surface reconstruction separates
+            basins even when adsorbate-substrate contacts look similar.
+        shell_cut: Optional radius in Angstrom selecting the local substrate
+            shell around the adsorbate (defaults to ``r_cut``).
 
     Returns:
         np.ndarray: The fingerprint, in Angstrom.
@@ -160,6 +168,36 @@ def fingerprint(
                     (ads_numbers[rows] == right) & (ads_numbers[cols] == left)
                 )
                 blocks.append(_padded(values[mask], length, r_cut))
+
+    if include_substrate_shell:
+        s_cut = float(r_cut) if shell_cut is None else float(shell_cut)
+        if not np.isfinite(s_cut) or s_cut <= 0.0:
+            raise ValueError(f"shell_cut must be positive, got {shell_cut!r}.")
+        if len(owner):
+            shell_ids = np.unique(owner[distance <= s_cut])
+        else:
+            shell_ids = np.empty(0, dtype=int)
+        if len(shell_ids) > 1:
+            sh_pos = sub_pos[shell_ids]
+            sh_num = sub_numbers[shell_ids]
+            s_rows, s_cols = np.triu_indices(len(shell_ids), k=1)
+            s_delta = sh_pos[s_cols] - sh_pos[s_rows]
+            if is_periodic(cell, pbc):
+                s_delta = displacements_mic(s_delta, cell, pbc)
+            s_vals = np.linalg.norm(s_delta, axis=1)
+            for position, left in enumerate(sub_elements):
+                for right in sub_elements[position:]:
+                    mask = (
+                        (sh_num[s_rows] == left) & (sh_num[s_cols] == right)
+                    ) | (
+                        (sh_num[s_rows] == right) & (sh_num[s_cols] == left)
+                    )
+                    blocks.append(_padded(s_vals[mask], length, r_cut))
+        else:
+            empty_vals = np.empty(0, dtype=float)
+            for position, _ in enumerate(sub_elements):
+                for _ in sub_elements[position:]:
+                    blocks.append(_padded(empty_vals, length, r_cut))
     return np.concatenate(blocks)
 
 
@@ -169,33 +207,38 @@ def cluster_minima(
     *,
     tau_f: float = 0.2,
     tau_e: float = 0.05,
+    linkage: Literal["medoid", "complete", "single"] = "medoid",
 ) -> np.ndarray:
     """Group structures into minima.
 
-    Two structures are linked when their fingerprints differ by at most
-    ``tau_f`` in the maximum norm and their energies by at most ``tau_e``;
-    a minimum is a connected component of that relation.
+    Supports three linkage modes:
+
+    * ``"medoid"`` (default): energy-sorted greedy medoid clustering. Each
+      structure joins the lowest-energy existing cluster whose medoid
+      (lowest-energy representative) agrees within ``tau_f`` in the maximum
+      norm and ``tau_e`` in energy; otherwise it starts a new cluster.
+      Eliminates single-linkage chaining on flat potential-energy surfaces.
+    * ``"complete"``: energy-sorted complete-linkage clustering. A structure
+      joins the lowest-energy cluster only when every member of that cluster
+      agrees within ``tau_f`` and ``tau_e``.
+    * ``"single"``: connected components of the ``(tau_f, tau_e)`` adjacency
+      graph (legacy behavior).
 
     Args:
         fingerprints: One fingerprint per structure, equal lengths.
         energies: One energy per structure, in eV.
-        tau_f: Fingerprint tolerance in Angstrom. The default was calibrated
-            on the reference cases of ``examples/dft-ref-case``: repeats of
-            one minimum from coordinates perturbed by 0.02-0.05 Angstrom
-            re-relax to fingerprints within 0.1 Angstrom of the parent in
-            95% and within 0.2 Angstrom in 98% of the cases (the rest left
-            the basin); the number of minima of a flat landscape falls
-            steeply up to 0.2 and slowly beyond.
-        tau_e: Energy tolerance in eV. Same calibration: the largest energy
-            difference of a repeat that stayed in its basin was 0.042 eV.
+        tau_f: Fingerprint tolerance in Angstrom.
+        tau_e: Energy tolerance in eV.
+        linkage: Clustering rule (``"medoid"``, ``"complete"``, or
+            ``"single"``).
 
     Returns:
         np.ndarray: The minimum of every structure, numbered from zero in
         order of increasing lowest energy.
 
     Raises:
-        ValueError: If the inputs are inconsistent or a tolerance is
-            negative.
+        ValueError: If the inputs are inconsistent, a tolerance is negative,
+            or ``linkage`` is unknown.
     """
     matrix = np.asarray(fingerprints, dtype=float)
     energy = np.asarray(energies, dtype=float)
@@ -203,10 +246,63 @@ def cluster_minima(
         raise ValueError("fingerprints and energies must have equal lengths.")
     if tau_f < 0.0 or tau_e < 0.0:
         raise ValueError("tau_f and tau_e must not be negative.")
+    if linkage not in ("medoid", "complete", "single"):
+        raise ValueError(
+            "linkage must be 'medoid', 'complete', or 'single', "
+            f"got {linkage!r}."
+        )
     count = len(energy)
     if count == 0:
         return np.empty(0, dtype=int)
     order = np.argsort(energy, kind="stable")
+
+    if linkage == "medoid":
+        labels = np.empty(count, dtype=int)
+        medoid_ids: list[int] = []
+        medoid_fps: list[np.ndarray] = []
+        medoid_e: list[float] = []
+        for idx in order.tolist():
+            fp_i = matrix[idx]
+            e_i = float(energy[idx])
+            assigned = -1
+            for cid, (m_e, m_fp) in enumerate(
+                zip(medoid_e, medoid_fps, strict=True)
+            ):
+                if abs(e_i - m_e) > tau_e:
+                    continue
+                if float(np.abs(fp_i - m_fp).max()) <= tau_f:
+                    assigned = cid
+                    break
+            if assigned < 0:
+                assigned = len(medoid_ids)
+                medoid_ids.append(idx)
+                medoid_fps.append(fp_i)
+                medoid_e.append(e_i)
+            labels[idx] = assigned
+        return labels
+
+    if linkage == "complete":
+        labels = np.empty(count, dtype=int)
+        clusters: list[list[int]] = []
+        for idx in order.tolist():
+            fp_i = matrix[idx]
+            e_i = float(energy[idx])
+            assigned = -1
+            for cid, members in enumerate(clusters):
+                mem_e = energy[members]
+                if float(np.abs(mem_e - e_i).max()) > tau_e:
+                    continue
+                if float(np.abs(matrix[members] - fp_i).max()) <= tau_f:
+                    assigned = cid
+                    break
+            if assigned < 0:
+                assigned = len(clusters)
+                clusters.append([idx])
+            else:
+                clusters[assigned].append(idx)
+            labels[idx] = assigned
+        return labels
+
     sorted_energy = energy[order]
     parent = np.arange(count)
 
@@ -251,12 +347,19 @@ def classify_motifs_and_basins(
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     include_hbonds: bool = True,
     hbond_min_angle: float | None = None,
+    distinguish_inter_adsorbate_hbond: bool = False,
+    detect_reconstruction: bool = False,
+    substrate_bonds: Literal["reference", "actual"] = "reference",
+    bliss_method: Literal["bliss", "nauty", "wl"] = "bliss",
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     tau_f: float = 0.08,
     tau_e: float = 0.01,
     r_cut: float = 6.0,
     length: int = 32,
+    include_substrate_shell: bool = False,
+    linkage: Literal["medoid", "complete", "single"] = "medoid",
     bonds: Mapping[str, Any] | None = None,
+    workers: int = 1,
 ) -> tuple[list[str], np.ndarray, np.ndarray]:
     """Classify relaxed structures into discrete motifs and geometric basins.
 
@@ -281,12 +384,22 @@ def classify_motifs_and_basins(
             non-covalent ``H...X`` contacts (``X in {N, O, F}``).
         hbond_min_angle: Optional minimum ``D-H...A`` angle in degrees for
             hydrogen bonds.
+        distinguish_inter_adsorbate_hbond: Distinguish inter-adsorbate from
+            adsorbate-substrate hydrogen bonds in motif keys.
+        detect_reconstruction: Detect substrate reconstruction against
+            ``reference_substrate``.
+        substrate_bonds: ``"reference"`` or ``"actual"`` substrate topology.
+        bliss_method: ``"bliss"`` (default), ``"nauty"``, or ``"wl"``.
         pair_overrides: Optional element-pair covalent cutoff overrides.
         tau_f: Intra-motif fingerprint tolerance in Angstrom.
         tau_e: Intra-motif energy tolerance in eV.
         r_cut: Clamping cutoff in Angstrom for :func:`fingerprint`.
         length: Distances kept per element pair in :func:`fingerprint`.
+        include_substrate_shell: Include local substrate-shell distances in
+            :func:`fingerprint`.
+        linkage: Linkage mode passed to :func:`cluster_minima`.
         bonds: Optional bond-perception config mapping.
+        workers: Optional parallel worker threads for Level 2 fingerprints.
 
     Returns:
         tuple[list[str], np.ndarray, np.ndarray]: ``(motif_keys, motif_ids,
@@ -297,6 +410,8 @@ def classify_motifs_and_basins(
         ValueError: If ``structures`` and ``energies`` have different lengths
             or tolerances are negative.
     """
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
     from graphatoms import local_adsorption_keys  # noqa: PLC0415
 
     from adsorption._bliss import BondRule  # noqa: PLC0415
@@ -316,27 +431,42 @@ def classify_motifs_and_basins(
     ref = _cached_reference(
         reference_substrate, rule, pair_overrides=pair_overrides
     )
-    motif_keys = list(
-        local_adsorption_keys(
+    motif_keys = [
+        str(k)
+        for k in local_adsorption_keys(
             structures,
             is_adsorbate=int(n_substrate),
             reference=ref,
             substrate_color=substrate_color,
             include_hbonds=include_hbonds,
             hbond_min_angle=hbond_min_angle,
+            distinguish_inter_adsorbate_hbond=(
+                distinguish_inter_adsorbate_hbond
+            ),
+            detect_reconstruction=detect_reconstruction,
+            substrate_bonds=substrate_bonds,
             pair_overrides=pair_overrides,
-            method="bliss",
+            method=bliss_method,
             parse_bonds=rule.to_parse_bonds(),
         )
-    )
-    fps = np.vstack(
-        [
-            fingerprint(
-                atoms, int(n_substrate), r_cut=float(r_cut), length=int(length)
-            )
-            for atoms in structures
-        ]
-    )
+    ]
+
+    def _one_fp(atoms: Atoms) -> np.ndarray:
+        return fingerprint(
+            atoms,
+            int(n_substrate),
+            r_cut=float(r_cut),
+            length=int(length),
+            include_substrate_shell=bool(include_substrate_shell),
+        )
+
+    n_workers = max(1, int(workers))
+    if n_workers > 1 and count >= 8:
+        with ThreadPoolExecutor(max_workers=min(n_workers, count)) as pool:
+            fp_list = list(pool.map(_one_fp, structures))
+    else:
+        fp_list = [_one_fp(atoms) for atoms in structures]
+    fps = np.vstack(fp_list)
 
     by_motif: dict[str, list[int]] = {}
     for idx, key in enumerate(motif_keys):
@@ -352,7 +482,11 @@ def classify_motifs_and_basins(
         members = by_motif[key]
         motif_ids[members] = m_id
         sub_labels = cluster_minima(
-            fps[members], energy[members], tau_f=tau_f, tau_e=tau_e
+            fps[members],
+            energy[members],
+            tau_f=tau_f,
+            tau_e=tau_e,
+            linkage=linkage,
         )
         for b_local in range(int(sub_labels.max()) + 1):
             sub_idx = [

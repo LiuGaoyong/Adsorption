@@ -11,8 +11,8 @@ from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import get_distances
 
+from adsorption.geometry.mic import displacements_mic
 from adsorption.geometry.site import build_site
 from adsorption.geometry.site_sources import (
     ResolvedSites,
@@ -138,12 +138,14 @@ def find_sites_pymatgen(
     indices_list: list[np.ndarray] = [np.empty(0, dtype=int) for _ in raw_sites]
     if len(surface) and raw_sites:
         site_pos = np.vstack([p for _, p, _ in raw_sites])
-        _, dists = get_distances(
-            site_pos,
-            atoms.positions[surface],
-            cell=atoms.cell,
-            pbc=atoms.pbc,
+        surf_pos = np.asarray(atoms.positions[surface], dtype=float)
+        diff = surf_pos[None, :, :] - site_pos[:, None, :]
+        mic_diff = displacements_mic(
+            diff,
+            atoms.cell.array,
+            np.asarray(atoms.pbc, dtype=bool),
         )
+        dists = np.linalg.norm(mic_diff, axis=-1)
         for row_idx, (_, _, k) in enumerate(raw_sites):
             if k is not None:
                 order = np.argsort(dists[row_idx])[:k]
@@ -194,14 +196,14 @@ def find_sites_acat(
         list[AdsorptionSite]: Discovered sites.
     """
     try:
-        import acat  # noqa: F401
+        import acat  # type: ignore[import-not-found] # noqa: F401
     except ImportError as exc:
         raise ImportError(
             "acat site finding needs `pip install 'adsorption[acat]'`."
         ) from exc
     atoms = _as_atoms(obj)
     with _numpy2_compat_for_acat():
-        from acat.adsorption_sites import (
+        from acat.adsorption_sites import (  # type: ignore[import-not-found]
             ClusterAdsorptionSites,
             SlabAdsorptionSites,
         )

@@ -11,8 +11,10 @@ from adsorption.filters.lennardjones import (
     LennardJonesScreenFilter,
 )
 from adsorption.filters.relaxation import EnergyFilter, OptimizedEnergyFilter
+from adsorption.filters.strain import AdsorbateStrainFilter
 
 __all__ = [
+    "AdsorbateStrainFilter",
     "EnergyFilter",
     "GeometryFilter",
     "LennardJonesEnergyFilter",

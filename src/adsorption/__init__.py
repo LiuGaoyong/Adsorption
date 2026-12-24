@@ -6,6 +6,11 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from adsorption.analysis.basins import classify_motifs_and_basins
+    from adsorption.analysis.ensemble import (
+        BoltzmannEnsembleResult,
+        boltzmann_ensemble,
+        ensemble_from_structures,
+    )
     from adsorption.base import (
         AdsorptionConfigurationFilterABC,
         AdsorptionConfigurationGeneratorABC,
@@ -17,6 +22,12 @@ if TYPE_CHECKING:
         AdsorptionConfigurationPipeline,
         Record,
     )
+    from adsorption.coadsorption import (
+        CoadsorptionCandidate,
+        CoadsorptionResult,
+        CoadsorptionStageResult,
+        SequentialAdsorptionRunner,
+    )
     from adsorption.dedup import (
         BasinDeduplicator,
         TrialDeduplicator,
@@ -24,6 +35,7 @@ if TYPE_CHECKING:
         local_bliss_key,
     )
     from adsorption.filters import (
+        AdsorbateStrainFilter,
         EnergyFilter,
         GeometryFilter,
         LennardJonesEnergyFilter,
@@ -31,10 +43,15 @@ if TYPE_CHECKING:
         OptimizedEnergyFilter,
     )
     from adsorption.generate import (
+        LADDER_RUNGS,
         AdsorptionConfigurationGenerator,
         BoundAdsorbate,
+        LadderRung,
         RandomConfigurationGenerator,
         Sampling,
+        coverage_radius_to_grid,
+        ladder_rung,
+        sampling_from_ladder,
     )
     from adsorption.generate.adsorbate import (
         AdsorbateSource,
@@ -53,18 +70,26 @@ if TYPE_CHECKING:
         SiteSource,
         SiteSpec,
         TopLayerSites,
+        WardSiteSelection,
     )
+    from adsorption.mc_bridge import AdsorptionPoseProposal
     from adsorption.system import GeometricTolerance, GeometricToleranceMixin
 
 __all__ = [
     "AdsorbateSource",
+    "AdsorbateStrainFilter",
     "AdsorptionConfigurationFilterABC",
     "AdsorptionConfigurationGenerator",
     "AdsorptionConfigurationGeneratorABC",
     "AdsorptionConfigurationPipeline",
+    "AdsorptionPoseProposal",
     "AutoSites",
     "BasinDeduplicator",
+    "BoltzmannEnsembleResult",
     "BoundAdsorbate",
+    "CoadsorptionCandidate",
+    "CoadsorptionResult",
+    "CoadsorptionStageResult",
     "ETKDGEnsemble",
     "EnergyFilter",
     "ExplicitEnsemble",
@@ -72,6 +97,8 @@ __all__ = [
     "FilterStage",
     "GeometryFilter",
     "GraphAtomsSites",
+    "LADDER_RUNGS",
+    "LadderRung",
     "LennardJonesEnergyFilter",
     "LennardJonesScreenFilter",
     "OptimizedEnergyFilter",
@@ -81,6 +108,7 @@ __all__ = [
     "RigidAdsorbate",
     "RotamerEnsemble",
     "Sampling",
+    "SequentialAdsorptionRunner",
     "SingleAdsorbate",
     "SiteSelection",
     "SiteSource",
@@ -89,15 +117,25 @@ __all__ = [
     "Trial",
     "TrialDeduplicator",
     "Verdict",
+    "WardSiteSelection",
     "bliss_key",
+    "boltzmann_ensemble",
     "classify_motifs_and_basins",
+    "coverage_radius_to_grid",
+    "ensemble_from_structures",
+    "ladder_rung",
     "local_bliss_key",
+    "sampling_from_ladder",
     "GeometricTolerance",
     "GeometricToleranceMixin",
 ]
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "AdsorbateSource": ("adsorption.generate.adsorbate", "AdsorbateSource"),
+    "AdsorbateStrainFilter": (
+        "adsorption.filters.strain",
+        "AdsorbateStrainFilter",
+    ),
     "AdsorptionConfigurationFilterABC": (
         "adsorption.base",
         "AdsorptionConfigurationFilterABC",
@@ -114,9 +152,29 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "adsorption.base.pipeline",
         "AdsorptionConfigurationPipeline",
     ),
+    "AdsorptionPoseProposal": (
+        "adsorption.mc_bridge",
+        "AdsorptionPoseProposal",
+    ),
     "AutoSites": ("adsorption.geometry", "AutoSites"),
     "BasinDeduplicator": ("adsorption.dedup", "BasinDeduplicator"),
+    "BoltzmannEnsembleResult": (
+        "adsorption.analysis.ensemble",
+        "BoltzmannEnsembleResult",
+    ),
     "BoundAdsorbate": ("adsorption.generate", "BoundAdsorbate"),
+    "CoadsorptionCandidate": (
+        "adsorption.coadsorption",
+        "CoadsorptionCandidate",
+    ),
+    "CoadsorptionResult": (
+        "adsorption.coadsorption",
+        "CoadsorptionResult",
+    ),
+    "CoadsorptionStageResult": (
+        "adsorption.coadsorption",
+        "CoadsorptionStageResult",
+    ),
     "ETKDGEnsemble": ("adsorption.generate.adsorbate", "ETKDGEnsemble"),
     "EnergyFilter": ("adsorption.filters", "EnergyFilter"),
     "ExplicitEnsemble": ("adsorption.generate.adsorbate", "ExplicitEnsemble"),
@@ -124,6 +182,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "FilterStage": ("adsorption.base", "FilterStage"),
     "GeometryFilter": ("adsorption.filters", "GeometryFilter"),
     "GraphAtomsSites": ("adsorption.geometry", "GraphAtomsSites"),
+    "LADDER_RUNGS": ("adsorption.generate.ladder", "LADDER_RUNGS"),
+    "LadderRung": ("adsorption.generate.ladder", "LadderRung"),
     "LennardJonesEnergyFilter": (
         "adsorption.filters",
         "LennardJonesEnergyFilter",
@@ -142,6 +202,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RigidAdsorbate": ("adsorption.generate.adsorbate", "RigidAdsorbate"),
     "RotamerEnsemble": ("adsorption.generate.adsorbate", "RotamerEnsemble"),
     "Sampling": ("adsorption.generate", "Sampling"),
+    "SequentialAdsorptionRunner": (
+        "adsorption.coadsorption",
+        "SequentialAdsorptionRunner",
+    ),
     "SingleAdsorbate": ("adsorption.generate.adsorbate", "SingleAdsorbate"),
     "SiteSelection": ("adsorption.geometry", "SiteSelection"),
     "SiteSource": ("adsorption.geometry", "SiteSource"),
@@ -150,12 +214,30 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "Trial": ("adsorption.base", "Trial"),
     "TrialDeduplicator": ("adsorption.dedup", "TrialDeduplicator"),
     "Verdict": ("adsorption.base", "Verdict"),
+    "WardSiteSelection": ("adsorption.geometry", "WardSiteSelection"),
     "bliss_key": ("adsorption.dedup", "bliss_key"),
+    "boltzmann_ensemble": (
+        "adsorption.analysis.ensemble",
+        "boltzmann_ensemble",
+    ),
     "classify_motifs_and_basins": (
         "adsorption.analysis.basins",
         "classify_motifs_and_basins",
     ),
+    "coverage_radius_to_grid": (
+        "adsorption.generate.ladder",
+        "coverage_radius_to_grid",
+    ),
+    "ensemble_from_structures": (
+        "adsorption.analysis.ensemble",
+        "ensemble_from_structures",
+    ),
+    "ladder_rung": ("adsorption.generate.ladder", "ladder_rung"),
     "local_bliss_key": ("adsorption.dedup", "local_bliss_key"),
+    "sampling_from_ladder": (
+        "adsorption.generate.ladder",
+        "sampling_from_ladder",
+    ),
     "GeometricTolerance": ("adsorption.system", "GeometricTolerance"),
     "GeometricToleranceMixin": (
         "adsorption.system",

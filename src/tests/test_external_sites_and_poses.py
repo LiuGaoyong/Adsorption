@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from ase.build import fcc111, molecule
 from ase.calculators.emt import EMT
 from graphatoms.system import Gas, System
@@ -39,6 +40,7 @@ def test_site_frame_and_generate_adsorption_poses():
 
 def test_pymatgen_sites_source():
     """Verify PymatgenSites resolves periodic slab sites."""
+    pytest.importorskip("pymatgen")
     slab = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
     raw = find_sites_pymatgen(slab, symm_reduce=0.01)
     assert len(raw) > 0

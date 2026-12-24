@@ -31,6 +31,7 @@ from adsorption.geometry import (
     GraphAtomsSites,
     SiteSelection,
     TopLayerSites,
+    WardSiteSelection,
 )
 from adsorption.runner.config import _instantiate
 from adsorption.utils.rdutils import (
@@ -66,6 +67,7 @@ def _adsorbate_parts(
         "charge": node.pop("charge", 0),
         "dihedrals": node.pop("dihedrals", 3),
         "max_rotamers": node.pop("max_rotamers", 64),
+        "filter_clashes": node.pop("filter_clashes", False),
     }
     return node, settings
 
@@ -118,6 +120,7 @@ def _build_adsorbate_source(
                 source,
                 dihedrals=settings["dihedrals"],
                 max_rotamers=int(settings["max_rotamers"]),
+                filter_clashes=bool(settings["filter_clashes"]),
                 seed=int(settings["conformer_seed"]),
                 anchor=anchor,
                 charge=int(settings["charge"]),
@@ -204,17 +207,45 @@ def _build_site_source(
             )
         if kind in {"graphatoms", "graph"}:
             selection = raw.get("selection", {}) or {}
-            return GraphAtomsSites(
-                max_ncore=int(raw.get("max_ncore", 3)),
-                unique=bool(raw.get("unique", True)),
-                selection=SiteSelection(
+            sel_kind = str(selection.get("kind", "cap")).strip().lower()
+            if sel_kind == "ward":
+                selector: SiteSelection | WardSiteSelection = WardSiteSelection(
+                    n_clusters=(
+                        None
+                        if selection.get("n_clusters") is None
+                        else int(selection["n_clusters"])
+                    ),
+                    distance_threshold=(
+                        None
+                        if selection.get("distance_threshold") is None
+                        else float(selection["distance_threshold"])
+                    ),
+                    per_core=selection.get("per_core"),
+                    element_aware=bool(selection.get("element_aware", True)),
+                    max_sites=(
+                        None
+                        if selection.get("max_sites") is None
+                        else int(selection["max_sites"])
+                    ),
+                )
+            else:
+                selector = SiteSelection(
                     max_sites=(
                         None
                         if selection.get("max_sites") is None
                         else int(selection["max_sites"])
                     ),
                     per_core=selection.get("per_core"),
+                )
+            return GraphAtomsSites(
+                max_ncore=int(raw.get("max_ncore", 3)),
+                unique=bool(raw.get("unique", True)),
+                selection=selector,
+                reduce_method=str(raw.get("reduce_method", "bliss")),  # type: ignore[arg-type]
+                exclude_adsorbate_atoms=bool(
+                    raw.get("exclude_adsorbate_atoms", False)
                 ),
+                respect_tags=bool(raw.get("respect_tags", False)),
                 use_graph_shell=bool(raw.get("use_graph_shell", False)),
                 scale=scale,
                 skin=skin,
@@ -249,10 +280,29 @@ def _build_sampling(protocol: Mapping[str, Any]) -> Sampling:
         "auto",
     }:
         d_min_node = None
+    d_step_node = protocol.get("d_step")
+    d_step = None if d_step_node is None else float(d_step_node)
+    ladder = protocol.get("ladder", protocol.get("theta_cov"))
+    if ladder is not None:
+        return Sampling.from_ladder(
+            ladder,
+            hemisphere=bool(protocol.get("hemisphere", True)),
+            include_normal=bool(protocol.get("include_normal", True)),
+            d_mode=str(protocol.get("d_mode", "array")),  # type: ignore[arg-type]
+            d_min=None if d_min_node is None else float(d_min_node),
+            d_max=float(protocol.get("d_max", 3.0)),
+            d_step=d_step,
+            d_floor=float(protocol.get("d_floor", 0.5)),
+            d_pad=float(protocol.get("d_pad", 3.0)),
+            d_contact_scale=float(protocol.get("d_contact_scale", 1.0)),
+            orientation_kind=protocol.get("orientation_kind", "auto"),
+            grid=grid,
+        )
     return Sampling(
         n_oa=int(protocol.get("n_oa", 200)),
         n_rot=int(protocol.get("n_rot", 200)),
         n_d=int(protocol.get("n_d", 12)),
+        d_step=d_step,
         d_min=None if d_min_node is None else float(d_min_node),
         d_max=float(protocol.get("d_max", 3.0)),
         d_min_radius_scale=float(protocol.get("d_min_radius_scale", 0.0)),

@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 import numpy as np
 from arrayff.neighbors import distance_pairs
-from arrayff.models.pairwise.lj_kim import KIM_LJ_PARAMETERS
+from arrayff.models.pairwise import KIM_LJ_PARAMETERS
 
 from adsorption.base import (
     AdsorptionConfigurationFilterABC,
@@ -251,6 +251,9 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         if not np.isfinite(r_cut) or r_cut <= 0.0:
             raise ValueError(f"r_cut must be positive, got {r_cut}.")
         self.r_cut = float(r_cut)
+        self._images_cache: dict[
+            tuple[bytes, bytes, bytes, float], _SubstrateImages
+        ] = {}
         self._check_bound(floor_check)
 
     def _build_floor_matrix(self) -> np.ndarray:
@@ -408,7 +411,10 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         periodic mask and the cutoff, so a moved substrate (e.g. a relaxed
         one) builds a new tree instead of reusing a stale one.
         """
-        cache = self.__dict__.setdefault("_images_cache", {})
+        cache = getattr(self, "_images_cache", None)
+        if cache is None:
+            cache = {}
+            self._images_cache = cache
         key = (
             np.ascontiguousarray(substrate, dtype=float).tobytes(),
             np.asarray(cell, dtype=float).tobytes(),
@@ -475,6 +481,105 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
                 "floor": float(floors[position]),
             },
         )
+
+    def evaluate_positions_batch(
+        self,
+        substrate_positions: np.ndarray,
+        substrate_numbers: np.ndarray,
+        cell: np.ndarray,
+        pbc: np.ndarray,
+        ads_positions_batch: np.ndarray,
+        adsorbate_numbers: np.ndarray,
+    ) -> list[Verdict]:
+        """Screen ``B`` adsorbate placements against one rigid substrate.
+
+        Executes a single batched KD-tree query across all ``B * m`` adsorbate
+        coordinates without constructing any :class:`ase.Atoms` or
+        :class:`~adsorption.base.Trial` objects. The returned verdicts are
+        bit-for-bit identical to calling :meth:`_evaluate` on each placement.
+
+        Args:
+            substrate_positions: Rigid substrate coordinates, shape ``(n, 3)``.
+            substrate_numbers: Substrate atomic numbers, shape ``(n,)``.
+            cell: ``(3, 3)`` cell matrix.
+            pbc: ``(3,)`` periodic-axis mask.
+            ads_positions_batch: Batch of adsorbate positions, shape
+                ``(B, m, 3)``.
+            adsorbate_numbers: Adsorbate atomic numbers, shape ``(m,)``.
+
+        Returns:
+            list[Verdict]: One geometric verdict per candidate in the batch.
+        """
+        batch = np.asarray(ads_positions_batch, dtype=float)
+        if batch.ndim != 3 or batch.shape[2] != 3:
+            raise ValueError(
+                f"ads_positions_batch must be (B, m, 3), got {batch.shape}."
+            )
+        n_batch, n_ads, _ = batch.shape
+        if n_batch == 0:
+            return []
+        sub_nums = np.asarray(substrate_numbers, dtype=int)
+        ads_nums = np.asarray(adsorbate_numbers, dtype=int)
+        n_substrate = len(sub_nums)
+        cutoff = self._cross_cutoff(sub_nums, ads_nums)
+        images = self._substrate_images(
+            np.asarray(substrate_positions, dtype=float),
+            np.asarray(cell, dtype=float),
+            np.asarray(pbc, dtype=bool),
+            cutoff,
+        )
+        flat_ads = batch.reshape(n_batch * n_ads, 3)
+        left, flat_idx, distance = images.query_raw(flat_ads)
+        if len(left) == 0:
+            return [
+                Verdict(True, value=float("inf"), reason="ok")
+                for _ in range(n_batch)
+            ]
+
+        batch_ids = flat_idx // n_ads
+        local_ads = flat_idx % n_ads
+        floors = self._pair_floors(sub_nums[left], ads_nums[local_ads])
+        slack = np.asarray(distance, dtype=float) - floors
+
+        # Group hits by batch index while preserving per-trial hit order so
+        # exact ties match single-trial ``np.argmin`` bit-for-bit.
+        order = np.argsort(batch_ids, kind="stable")
+        s_batch = batch_ids[order]
+        s_left = left[order]
+        s_ads = local_ads[order]
+        s_dist = distance[order]
+        s_floor = floors[order]
+        s_slack = slack[order]
+
+        starts = np.searchsorted(s_batch, np.arange(n_batch), side="left")
+        ends = np.searchsorted(s_batch, np.arange(n_batch), side="right")
+
+        verdicts: list[Verdict] = []
+        for idx in range(n_batch):
+            lo = int(starts[idx])
+            hi = int(ends[idx])
+            if lo == hi:
+                verdicts.append(Verdict(True, value=float("inf"), reason="ok"))
+                continue
+            pos = lo + int(np.argmin(s_slack[lo:hi]))
+            val = float(s_slack[pos])
+            ok = val >= 0.0
+            verdicts.append(
+                Verdict(
+                    accepted=ok,
+                    value=val,
+                    reason="ok" if ok else "floor",
+                    detail={
+                        "pair": (
+                            int(s_left[pos]),
+                            int(s_ads[pos]) + n_substrate,
+                        ),
+                        "r": float(s_dist[pos]),
+                        "floor": float(s_floor[pos]),
+                    },
+                )
+            )
+        return verdicts
 
     def signature(self) -> Mapping[str, Any]:
         """Return the parameters that identify this filter.

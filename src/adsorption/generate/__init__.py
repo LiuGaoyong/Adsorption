@@ -7,6 +7,14 @@ a direction grid, a rotation set and a distance array, and
 """
 
 from adsorption.generate.generator import AdsorptionConfigurationGenerator
+from adsorption.generate.ladder import (
+    LADDER_RUNGS,
+    LadderLevel,
+    LadderRung,
+    coverage_radius_to_grid,
+    ladder_rung,
+    sampling_from_ladder,
+)
 from adsorption.generate.orientation import (
     OrientationShape,
     build_orientation,
@@ -44,12 +52,18 @@ __all__ = [
     "DEFAULT_N_D",
     "DEFAULT_N_OA",
     "DEFAULT_N_ROT",
+    "LADDER_RUNGS",
+    "LadderLevel",
+    "LadderRung",
     "RandomConfigurationGenerator",
     "Sampling",
     "SiteFrame",
     "OrientationShape",
     "build_orientation",
     "compute_site_frame",
+    "coverage_radius_to_grid",
     "detect_shape",
     "generate_adsorption_poses",
+    "ladder_rung",
+    "sampling_from_ladder",
 ]

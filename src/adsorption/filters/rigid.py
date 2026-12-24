@@ -69,20 +69,20 @@ class FixRigidBody(FixConstraint):
         kept = {0: 3, 1: 5}.get(rank, 6)
         return 3 * int(self.index.size) - kept
 
-    def adjust_positions(self, atoms: Atoms, newpositions: np.ndarray) -> None:
+    def adjust_positions(self, atoms: Atoms, new: np.ndarray) -> None:
         """Replace the proposed positions by their closest rigid image.
 
         Args:
             atoms: The structure being optimised (unused).
-            newpositions: Proposed positions, modified in place.
+            new: Proposed positions, modified in place.
         """
-        proposed = newpositions[self.index]
+        proposed = new[self.index]
         centroid = proposed.mean(axis=0)
         covariance = self.reference.T @ (proposed - centroid)
         u, _, vt = np.linalg.svd(covariance)
         sign = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
         rotation = vt.T @ np.diag([1.0, 1.0, sign]) @ u.T
-        newpositions[self.index] = self.reference @ rotation.T + centroid
+        new[self.index] = self.reference @ rotation.T + centroid
 
     def adjust_forces(self, atoms: Atoms, forces: np.ndarray) -> None:
         """Project the forces of the body onto the rigid motions.
@@ -104,7 +104,7 @@ class FixRigidBody(FixConstraint):
         """Refuse a reordering: the reference shape is tied to the indices."""
         raise IndexError("FixRigidBody does not support reordering the atoms.")
 
-    def todict(self) -> dict[str, Any]:
+    def todict(self) -> dict[str, Any]:  # type: ignore[override]
         """Return a serialisable description of the constraint."""
         return {
             "name": "FixRigidBody",

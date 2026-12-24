@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
-
-if TYPE_CHECKING:
-    from graphatoms.arrayapi import Array, ArrayNamespace
 
 
 def _namespace(*arrays: Any) -> Any:
@@ -19,7 +16,7 @@ def _namespace(*arrays: Any) -> Any:
     return get_namespace(*arrays)
 
 
-def quaternion_apply(quaternion: Array, point: Array) -> Array:
+def quaternion_apply(quaternion: Any, point: Any) -> Any:
     """Apply the rotation given by a quaternion to a 3D point.
 
     Usual array API rules for broadcasting apply.
@@ -31,13 +28,13 @@ def quaternion_apply(quaternion: Array, point: Array) -> Array:
     Returns:
         Array of rotated points of shape (..., 3).
     """
-    xp: ArrayNamespace = _namespace(quaternion, point)
+    xp: Any = _namespace(quaternion, point)
 
     if point.shape[-1] != 3:
         raise ValueError(f"Points are not in 3D, {point.shape}.")
 
     real_parts = xp.zeros(
-        point.shape[:-1] + (1,),
+        tuple(int(d) for d in point.shape[:-1]) + (1,),
         dtype=point.dtype,
         device=point.device,
     )
@@ -49,7 +46,7 @@ def quaternion_apply(quaternion: Array, point: Array) -> Array:
     return out[..., 1:]
 
 
-def standardize_quaternion(quaternions: Array) -> Array:
+def standardize_quaternion(quaternions: Any) -> Any:
     """Convert a unit quaternion to a standard form.
 
     i.e. get one in which the real part is non negative.
@@ -61,11 +58,11 @@ def standardize_quaternion(quaternions: Array) -> Array:
     Returns:
         Standardized quaternions as array of shape (..., 4).
     """
-    xp: ArrayNamespace = _namespace(quaternions)
+    xp: Any = _namespace(quaternions)
     return xp.where(quaternions[..., 0:1] < 0, -quaternions, quaternions)
 
 
-def quaternion_invert(quaternion: Array) -> Array:
+def quaternion_invert(quaternion: Any) -> Any:
     """Given a quaternion representing rotation.
 
     i.e. get the quaternion representing its inverse.
@@ -77,12 +74,12 @@ def quaternion_invert(quaternion: Array) -> Array:
     Returns:
         The inverse, an array of quaternions of shape (..., 4).
     """
-    xp: ArrayNamespace = _namespace(quaternion)
+    xp: Any = _namespace(quaternion)
     scaling = xp.asarray([1, -1, -1, -1], device=quaternion.device)
     return quaternion * scaling
 
 
-def quaternion_raw_multiply(a: Array, b: Array) -> Array:
+def quaternion_raw_multiply(a: Any, b: Any) -> Any:
     """Multiply two quaternions.
 
     Usual array API rules for broadcasting apply.
@@ -94,7 +91,7 @@ def quaternion_raw_multiply(a: Array, b: Array) -> Array:
     Returns:
         The product of a and b, an array of quaternions shape (..., 4).
     """
-    xp: ArrayNamespace = _namespace(a, b)
+    xp: Any = _namespace(a, b)
 
     aw, ax, ay, az = xp.unstack(a, axis=-1)
     bw, bx, by, bz = xp.unstack(b, axis=-1)
@@ -108,9 +105,9 @@ def quaternion_raw_multiply(a: Array, b: Array) -> Array:
 def random_quaternions(
     n: int,
     *,
-    xp: ArrayNamespace | None = None,
+    xp: Any | None = None,
     rng: np.random.Generator | None = None,
-) -> Array:
+) -> Any:
     """Generate Haar-uniform random quaternions representing rotations.
 
     i.e. versors with nonnegative real part. Normalised standard Gaussian
@@ -125,9 +122,7 @@ def random_quaternions(
     Returns:
         Quaternions as array of shape (N, 4).
     """
-    if xp is None:
-        xp = np
-    assert xp is not None
+    ns: Any = np if xp is None else xp
 
     generator = np.random.default_rng() if rng is None else rng
     o = generator.standard_normal((int(n), 4)).astype(float, copy=False)
@@ -135,10 +130,10 @@ def random_quaternions(
     norms = np.where(norms > 1e-12, norms, 1.0)
     o = o / norms
     o[o[:, 0] < 0] *= -1.0
-    return xp.asarray(o, dtype=float)
+    return ns.asarray(o, dtype=float)
 
 
-def _copysign(a: Array, b: Array) -> Array:
+def _copysign(a: Any, b: Any) -> Any:
     """Return an array where each element has the absolute value.
 
     taken from the corresponding element of a, with sign taken from
@@ -152,7 +147,7 @@ def _copysign(a: Array, b: Array) -> Array:
     Returns:
         Array of the same shape as a with the signs of b.
     """
-    xp: ArrayNamespace = _namespace(a, b)
+    xp: Any = _namespace(a, b)
 
     signs_differ = (a < 0) != (b < 0)
     return xp.where(signs_differ, -a, a)

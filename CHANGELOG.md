@@ -3,18 +3,32 @@
 All notable releases of `adsorption` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/adsorption/#history).
 
-## [Unreleased]
+## [0.4.0] - Unreleased
+
+### Breaking changes
+
+- Removed deprecated aliases (`adsorption.geometry.{rotation, rotations, sites}`) and private upstream calls; requires `arrayff>=0.4.1` and `graphatoms>=4.2.0` (`adsorption` targets `arrayff 0.4.2` / `graphatoms 4.2.1`).
 
 ### Added
 
-- Consolidated external adsorption site sources (`PymatgenSites`, `AcatSites`, `AdsorptionSite`, `find_sites_pymatgen`, `find_sites_acat`) and zero-copy local pose primitives (`SiteFrame`, `compute_site_frame`, `generate_adsorption_poses`) into `adsorption.geometry` / `adsorption.generate`, plus optional `acat` and `pymatgen` extras.
-- Added covalent-radius fallback in `GeometryFilter` for elements absent from OpenKIM LJ tables.
+- **Progressive coverage ladder (`Sampling.from_ladder("L1".."L5")`) & RDKit rotamer ensembles (`RotamerEnsemble`)**:
+  - Added 5-tier sampling presets (`L1`–`L5`) and hybridization-aware dihedral conformer enumeration (`dihedrals="auto"`, intramolecular clash filtering).
+- **Batch zero-`Atoms` geometry & strain screening (`GeometryFilter`, `AdsorbateStrainFilter`)**:
+  - Added vectorized batch `GeometryFilter.evaluate_batch` (eliminating per-trial ASE `Atoms` allocations on hot paths, achieving **3.04×** generate speedup on `cu111-orthogonal` with 12/12 identical fingerprints).
+  - Added `AdsorbateStrainFilter` powered by `ArrayFF` `PowerRepulsion` / `Mie` potentials and `BatchedLBFGS` / `BatchedBFGS` rigid-substrate pre-relaxation.
+- **Sequential co-adsorption & site exclusion**:
+  - Added `GraphAtomsSites(exclude_adsorbate_atoms=True, is_adsorbate=...)` forwarding to `GraphAtoms 4.2.1`, `AdsorptionConfigurationGenerator(n_clean_substrate=...)`, and sequential multi-adsorbate builder (`SequentialCoadsorptionGenerator`) with `substrate_topology="binding"|"shell"` and `distance_mode="edge"` deduplication support.
+- **Unified multi-node parallel engines & `arrayff.parallel` delegation**:
+  - Consolidated external adsorption site sources (`PymatgenSites`, `AcatSites`, `AdsorptionSite`, `find_sites_pymatgen`, `find_sites_acat`) and zero-copy local pose primitives (`SiteFrame`, `compute_site_frame`, `generate_adsorption_poses`) into `adsorption.geometry` / `adsorption.generate`, plus optional `acat` and `pymatgen` extras.
+  - Added covalent-radius fallback in `GeometryFilter` for elements absent from OpenKIM LJ tables.
+  - Added multi-node parallel engines (`multiprocessing`, `dask`, `dask-mpi`, and `mpi`) to `adsorption-run` and `adsorption-relax` via `arrayff.parallel`'s unified `WorkerPoolProtocol`, `iter_ordered_pool`, and `MPISession`, along with optional `dask`, `dask-mpi`, and `mpi` extras, early `bootstrap_dask_mpi()` SPMD entry, non-root MPI write guards, `max_inflight_per_worker=2` pipelining for distributed Dask pools, `n_jobs < 0` cluster auto-sizing, and `--cluster-address` / `--scheduler-file` / `--interface` options.
 
 ### Changed
 
 - Delegated engine selection, thread budgets, Ray startup, and streaming `ReorderBuffer` to `arrayff.parallel`.
 - Delegated `PeriodicImageTree`, `displacements_mic`, and `lattice_shifts` in `adsorption.geometry.mic` to `arrayff.neighbors` (`MICKDTree` boundary-skin pruning, zero fingerprint drift).
 - Delegated `adsorption.filters.relaxation.call_optimization` to `arrayff.optimize.call_optimization`.
+- Achieved strict Pyright cleanliness (`0 errors, 0 warnings`) across `src/adsorption`.
 
 ## [0.3.3] - 2026-12-20
 

@@ -85,7 +85,28 @@ def test_resolve_engine_requires_ray(
 
 def test_resolve_engine_rejects_unknown_names() -> None:
     with pytest.raises(ValueError):
-        _resolve_engine("mpi", 2)
+        _resolve_engine("unknown_engine", 2)
+
+
+def test_multiprocessing_worker_pool_matches_serial(tmp_path: Path) -> None:
+    cfg = _config()
+    serial = run_config(cfg, output=tmp_path / "serial", n_jobs=1)
+    mp_res = run_config(
+        cfg,
+        output=tmp_path / "mp",
+        n_jobs=2,
+        engine="multiprocessing",
+    )
+    assert mp_res.engine == "multiprocessing"
+    assert mp_res.n_actors == 2
+    assert mp_res.total == serial.total == 4
+    assert mp_res.accepted == serial.accepted == 4
+    assert (tmp_path / "serial" / "records.jsonl").read_bytes() == (
+        tmp_path / "mp" / "records.jsonl"
+    ).read_bytes()
+    assert _db_rows(tmp_path / "serial" / "accepted.db") == _db_rows(
+        tmp_path / "mp" / "accepted.db"
+    )
 
 
 def _config(parallel: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -573,3 +594,92 @@ def test_loky_consecutive_runs_isolate_generators_and_stream_xyz(
     assert len(xyz_frames) == s2.accepted
     indices = [int(frame.info["index"]) for frame in xyz_frames]
     assert indices == sorted(indices)
+
+
+@pytest.mark.parametrize("engine", ["dask", "dask-mpi"])
+def test_dask_and_dask_mpi_worker_pool_match_serial_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+) -> None:
+    """Mocked dask / dask-mpi routing uses get_worker_pool and matches serial."""
+    import arrayff.parallel as aff_par
+    from arrayff.parallel import SerialWorkerPool
+    import arrayff.parallel.registry as reg
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_get_worker_pool(
+        worker_factory: Any,
+        *,
+        backend: str = "auto",
+        size: int | None = None,
+        **kwargs: Any,
+    ) -> SerialWorkerPool:
+        del size
+        captured.append((backend, dict(kwargs)))
+        return SerialWorkerPool(worker_factory)
+
+    monkeypatch.setattr(reg, "dask_available", lambda: True)
+    monkeypatch.setattr(reg, "dask_mpi_available", lambda: True)
+    monkeypatch.setattr(aff_par, "get_worker_pool", fake_get_worker_pool)
+
+    cfg = _dedup_config()
+    cfg["parallel"].update(
+        {
+            "address": "tcp://127.0.0.1:8786",
+            "interface": "eth0",
+        }
+    )
+    serial = run_config(cfg, output=tmp_path / "serial", n_jobs=1)
+    par = run_config(
+        cfg,
+        output=tmp_path / engine.replace("-", "_"),
+        n_jobs=2,
+        engine=engine,
+    )
+    assert captured and captured[0][0] == engine
+    assert captured[0][1]["interface"] == "eth0"
+    assert captured[0][1]["use_actors"] is True
+    if engine == "dask":
+        assert captured[0][1]["address"] == "tcp://127.0.0.1:8786"
+    else:
+        assert captured[0][1]["shutdown_mpi_on_exit"] is True
+    assert par.engine == engine
+    assert par.total == serial.total == 64
+    assert par.accepted == serial.accepted == 16
+    assert (tmp_path / "serial" / "records.jsonl").read_bytes() == (
+        tmp_path / engine.replace("-", "_") / "records.jsonl"
+    ).read_bytes()
+
+
+def test_mpi_runner_matches_serial_mocked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mocked MPI SPMD runner uses MPIWorkerPoolSession and matches serial."""
+    import contextlib
+    import arrayff.parallel as aff_par
+    from arrayff.parallel import SerialWorkerPool
+    import arrayff.parallel.registry as reg
+
+    @contextlib.contextmanager
+    def fake_mpi_pool_session(worker_factory: Any, **kwargs: Any):
+        del kwargs
+        with SerialWorkerPool(worker_factory) as pool:
+            yield pool
+
+    monkeypatch.setattr(reg, "mpi_available", lambda: True)
+    monkeypatch.setattr(
+        aff_par, "MPIWorkerPoolSession", fake_mpi_pool_session
+    )
+
+    cfg = _dedup_config()
+    serial = run_config(cfg, output=tmp_path / "serial", n_jobs=1)
+    par = run_config(cfg, output=tmp_path / "mpi", n_jobs=2, engine="mpi")
+    assert par.engine == "mpi"
+    assert par.total == serial.total == 64
+    assert par.accepted == serial.accepted == 16
+    assert (tmp_path / "serial" / "records.jsonl").read_bytes() == (
+        tmp_path / "mpi" / "records.jsonl"
+    ).read_bytes()
