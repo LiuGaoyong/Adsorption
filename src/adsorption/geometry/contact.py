@@ -29,7 +29,7 @@ from collections.abc import Iterable, Mapping
 
 import numpy as np
 from ase import Atoms
-from arrayff.models.pairwise import KIM_LJ_PARAMETERS
+from arrayff.models.pairwise.lj import KIM_LJ_PARAMETERS
 
 from adsorption.geometry.mic import (
     displacements_mic,

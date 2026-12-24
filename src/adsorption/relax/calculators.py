@@ -49,7 +49,9 @@ def _nequip(options: Mapping[str, Any]) -> Calculator:
         from nequip.integrations.ase import NequIPCalculator
     except ImportError:
         try:
-            from nequip.ase import NequIPCalculator
+            from nequip.ase import (  # pyright: ignore[reportMissingImports]
+                NequIPCalculator,
+            )
         except ImportError as error:  # pragma: no cover - optional dependency
             raise ImportError(
                 "The 'nequip' calculator needs NequIP; install it with "

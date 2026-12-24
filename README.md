@@ -62,7 +62,7 @@ graphs, local adsorption keys, and persistence).
   pre-relaxation.
 - **Sequential multi-adsorbate / co-adsorption**:
   `GraphAtomsSites(exclude_adsorbate_atoms=True)` (distinguishing symmetry-broken
-  sites induced by pre-existing co-adsorbates), `SequentialCoadsorptionGenerator`,
+  sites induced by pre-existing co-adsorbates), `SequentialAdsorptionRunner`,
   and `substrate_topology="binding"|"shell"` + `distance_mode="edge"` local BLISS
   deduplication.
 

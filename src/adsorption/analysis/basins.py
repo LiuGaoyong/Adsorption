@@ -412,9 +412,10 @@ def classify_motifs_and_basins(
     """
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-    from graphatoms import local_adsorption_keys  # noqa: PLC0415
-
-    from adsorption._bliss import BondRule  # noqa: PLC0415
+    from adsorption._bliss import (  # noqa: PLC0415
+        BondRule,
+        call_local_adsorption_keys,
+    )
     from adsorption.dedup import _cached_reference  # noqa: PLC0415
 
     energy = np.asarray(energies, dtype=float)
@@ -431,25 +432,22 @@ def classify_motifs_and_basins(
     ref = _cached_reference(
         reference_substrate, rule, pair_overrides=pair_overrides
     )
-    motif_keys = [
-        str(k)
-        for k in local_adsorption_keys(
-            structures,
-            is_adsorbate=int(n_substrate),
-            reference=ref,
-            substrate_color=substrate_color,
-            include_hbonds=include_hbonds,
-            hbond_min_angle=hbond_min_angle,
-            distinguish_inter_adsorbate_hbond=(
-                distinguish_inter_adsorbate_hbond
-            ),
-            detect_reconstruction=detect_reconstruction,
-            substrate_bonds=substrate_bonds,
-            pair_overrides=pair_overrides,
-            method=bliss_method,
-            parse_bonds=rule.to_parse_bonds(),
-        )
-    ]
+    motif_keys = call_local_adsorption_keys(
+        structures,
+        is_adsorbate=int(n_substrate),
+        reference=ref,
+        substrate_color=substrate_color,
+        include_hbonds=include_hbonds,
+        hbond_min_angle=hbond_min_angle,
+        distinguish_inter_adsorbate_hbond=(
+            distinguish_inter_adsorbate_hbond
+        ),
+        detect_reconstruction=detect_reconstruction,
+        substrate_bonds=substrate_bonds,
+        pair_overrides=pair_overrides,
+        method=bliss_method,
+        parse_bonds=rule.to_parse_bonds(),
+    )
 
     def _one_fp(atoms: Atoms) -> np.ndarray:
         return fingerprint(

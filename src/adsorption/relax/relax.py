@@ -274,9 +274,13 @@ def _minimize(
         }
 
     from arrayff.optimize import (  # noqa: PLC0415
+        OptimizationResult as _OptimizationResult,
         call_optimization as _arrayff_call_optimization,
     )
 
+    has_nsteps = "nsteps" in getattr(
+        _OptimizationResult, "__dataclass_fields__", {}
+    ) or hasattr(_OptimizationResult, "nsteps")
     res = _arrayff_call_optimization(
         atoms,
         calculator,
@@ -284,14 +288,19 @@ def _minimize(
         max_steps=int(settings.max_steps),
         fmax=float(settings.fmax),
         logfile=None,
-        record_trajectory=False,
+        record_trajectory=not has_nsteps,
     )
     energy = float(atoms.get_potential_energy())
     force = _max_force(atoms)
+    n_steps = (
+        int(getattr(res, "nsteps"))
+        if has_nsteps
+        else max(len(res.lst) - 1, 0)
+    )
     return {
         "energy_initial": initial,
         "energy": energy,
-        "n_steps": int(res.nsteps),
+        "n_steps": n_steps,
         "fmax_final": force,
         "converged": bool(force <= float(settings.fmax)),
         "seconds": time.perf_counter() - started,
@@ -370,9 +379,13 @@ def lj_prerelax(
         ads.constraints = [FixRigidBody(body, ads.positions)]
     calc = RigidSubstrateAdsorbateCalculator(evaluator, block)
     from arrayff.optimize import (  # noqa: PLC0415
+        OptimizationResult as _OptimizationResult,
         call_optimization as _arrayff_call_optimization,
     )
 
+    has_nsteps = "nsteps" in getattr(
+        _OptimizationResult, "__dataclass_fields__", {}
+    ) or hasattr(_OptimizationResult, "nsteps")
     started = time.perf_counter()
     res = _arrayff_call_optimization(
         ads,
@@ -381,15 +394,20 @@ def lj_prerelax(
         max_steps=int(settings.lj_max_steps),
         fmax=float(settings.lj_fmax),
         logfile=None,
-        record_trajectory=False,
+        record_trajectory=not has_nsteps,
     )
     energy = float(ads.get_potential_energy())
     force = _max_force(ads)
     shift = ads.positions - raw_ads_pos
     atoms.positions[n_substrate:] = ads.positions
+    lj_steps = (
+        int(getattr(res, "nsteps"))
+        if has_nsteps
+        else max(len(res.lst) - 1, 0)
+    )
     return {
         "lj_energy": energy,
-        "lj_steps": int(res.nsteps),
+        "lj_steps": lj_steps,
         "lj_converged": bool(force <= float(settings.lj_fmax)),
         "lj_seconds": time.perf_counter() - started,
         "lj_shift": float(np.linalg.norm(shift, axis=1).max()),

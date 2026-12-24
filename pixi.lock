@@ -8609,17 +8609,21 @@ packages:
   requires_dist:
   - ase
   - arrayff>=0.4.1
+  - graphatoms>=4.2.0
   - joblib
   - numpy
   - scipy
   - scikit-learn
   - typing-extensions
-  - graphatoms>=4.2.0
   - rdkit>=2025
   - hydra-core
   - pyyaml>=6
   - nequip>=0.17.0 ; extra == 'nequip'
   - python-docx>=1.1 ; extra == 'docs'
+  - mkdocs>=1.6,<2.0 ; extra == 'docs'
+  - mkdocs-material>=9.5 ; extra == 'docs'
+  - mkdocs-static-i18n>=1.2 ; extra == 'docs'
+  - mkdocstrings[python]>=0.26 ; extra == 'docs'
   - ray>=2.50 ; extra == 'ray'
   - dask>=2024.1 ; extra == 'dask'
   - distributed>=2024.1 ; extra == 'dask'

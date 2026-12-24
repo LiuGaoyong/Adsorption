@@ -561,6 +561,7 @@ def test_sequential_adsorption_runner_two_co_and_coadsorption() -> None:
 
 def test_mc_bridge_pose_proposal_with_arrayff_grand_canonical() -> None:
     """AdsorptionPoseProposal plugs directly into arrayff.mc.GrandCanonical."""
+    import arrayff.mc as aff_mc
     from arrayff.mc import GrandCanonical
 
     slab = _cu111_slab()
@@ -581,6 +582,11 @@ def test_mc_bridge_pose_proposal_with_arrayff_grand_canonical() -> None:
     assert np.isfinite(log_q)
     rev_log_q = proposal.reverse_log_q(slab, mol)
     assert abs(log_q - rev_log_q) < 1e-10
+
+    if getattr(aff_mc, "MoleculeInsertDeleteMove", None) is None:
+        with pytest.raises(ImportError, match="arrayff>=0.4.2"):
+            proposal.as_move(chemical_potential=-0.5, min_n=0, max_n=2)
+        return
 
     move = proposal.as_move(chemical_potential=-0.5, min_n=0, max_n=2)
     sampler = GrandCanonical(

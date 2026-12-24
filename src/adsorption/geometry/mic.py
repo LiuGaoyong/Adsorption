@@ -9,7 +9,7 @@ semantics.
 
 from __future__ import annotations
 
-from typing import Literal, overload
+from typing import Any, Literal, overload
 
 import numpy as np
 from arrayff.neighbors import (
@@ -158,8 +158,14 @@ class PeriodicImageTree:
             self._tree = MICKDTree(
                 points, cell=self.cell, pbc=self.axes, cutoff=self.cutoff
             )
-        self.owner = np.asarray(self._tree.image_owners, dtype=int)
-        self.tree = self._tree.kdtree
+        owners_raw = getattr(self._tree, "image_owners", None)
+        if owners_raw is None:
+            owners_raw = getattr(self._tree, "_orig")
+        self.owner = np.asarray(owners_raw, dtype=int)
+        kd_tree = getattr(self._tree, "kdtree", None)
+        if kd_tree is None:
+            kd_tree = getattr(self._tree, "_tree")
+        self.tree: Any = kd_tree
 
     def wrap(self, positions: np.ndarray) -> np.ndarray:
         """Wrap positions into the cell along the periodic axes."""
@@ -171,6 +177,14 @@ class PeriodicImageTree:
             points, self.cell, self.inverse, self.axes
         )
 
+    def _query_points(
+        self, points: np.ndarray, *, wrapped: bool
+    ) -> np.ndarray:
+        """Return ``points`` wrapped into the internal tree working cell."""
+        if wrapped and bool(getattr(self._tree, "_cell_matches_work", True)):
+            return points
+        return np.asarray(self._tree.wrap(points), dtype=float)
+
     def has_any_within(
         self,
         points: np.ndarray,
@@ -179,7 +193,55 @@ class PeriodicImageTree:
         wrapped: bool = False,
     ) -> bool:
         """Return whether any query point lies within ``cutoff``."""
-        return bool(self._tree.has_any_within(points, cutoff, wrapped=wrapped))
+        native_fn: Any = getattr(self._tree, "has_any_within", None)
+        if native_fn is not None:
+            return bool(native_fn(points, cutoff, wrapped=wrapped))
+        return self._fallback_has_any_within(points, cutoff, wrapped=wrapped)
+
+    def _fallback_has_any_within(
+        self,
+        points: np.ndarray,
+        cutoff: float | np.ndarray,
+        *,
+        wrapped: bool = False,
+    ) -> bool:
+        """Compatibility ``has_any_within`` path for ``arrayff 0.4.1``."""
+        p1_raw = np.asarray(points, dtype=float)
+        p1_arr = p1_raw.reshape(1, 3) if p1_raw.ndim == 1 else p1_raw
+        if p1_arr.ndim != 2 or p1_arr.shape[1] != 3:
+            raise ValueError(
+                f"points must have shape (m, 3) or (3,); got {p1_raw.shape}."
+            )
+        m = len(p1_arr)
+        if m == 0 or self.n == 0 or self.tree is None:
+            return False
+        r_arr = np.asarray(cutoff, dtype=float)
+        if r_arr.ndim == 0:
+            r_vec = np.full(m, float(r_arr), dtype=float)
+        else:
+            r_vec = r_arr.reshape(-1)
+            if len(r_vec) != m:
+                raise ValueError(
+                    f"cutoff length {len(r_vec)} does not match points {m}."
+                )
+        max_r = float(np.max(r_vec))
+        if max_r < 0.0:
+            return False
+        if self.periodic and max_r > self.cutoff + 1e-12:
+            raise ValueError(
+                f"Query radius {max_r} exceeds tree cutoff {self.cutoff}."
+            )
+        q_pts = self._query_points(p1_arr, wrapped=wrapped)
+        n_tree = len(self.owner)
+        ub = (
+            min(self.cutoff, max_r + 1e-12)
+            if self.periodic
+            else max_r + 1e-12
+        )
+        dists, raw_idx = self.tree.query(q_pts, k=1, distance_upper_bound=ub)
+        dists_arr = np.asarray(dists, dtype=float).reshape(m)
+        idx_arr = np.asarray(raw_idx, dtype=np.intp).reshape(m)
+        return bool(np.any((idx_arr < n_tree) & (dists_arr <= r_vec)))
 
     def query_nearest(
         self,
@@ -189,7 +251,99 @@ class PeriodicImageTree:
         wrapped: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(distances, owner_indices)`` of the ``k`` nearest images."""
-        return self._tree.query_nearest(points, k=k, wrapped=wrapped)
+        native_fn: Any = getattr(self._tree, "query_nearest", None)
+        if native_fn is not None:
+            dists, owners = native_fn(points, k=k, wrapped=wrapped)
+            return np.asarray(dists, dtype=float), np.asarray(
+                owners, dtype=np.intp
+            )
+        return self._fallback_query_nearest(points, k=k, wrapped=wrapped)
+
+    def _fallback_query_nearest(
+        self,
+        points: np.ndarray,
+        *,
+        k: int = 1,
+        wrapped: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compatibility ``query_nearest`` path for ``arrayff 0.4.1``."""
+        k_int = int(k)
+        if k_int < 1:
+            raise ValueError(f"k must be >= 1; got {k}.")
+        p1_raw = np.asarray(points, dtype=float)
+        single = p1_raw.ndim == 1
+        p1_arr = p1_raw.reshape(1, 3) if single else p1_raw
+        if p1_arr.ndim != 2 or p1_arr.shape[1] != 3:
+            raise ValueError(
+                f"points must have shape (m, 3) or (3,); got {p1_raw.shape}."
+            )
+        m = len(p1_arr)
+        bound = self.cutoff if self.periodic else np.inf
+        if m == 0 or self.n == 0 or self.tree is None:
+            if k_int == 1:
+                d_out = np.full(m, np.inf, dtype=float)
+                i_out = np.full(m, -1, dtype=np.intp)
+                if single:
+                    return np.asarray(d_out[0]), np.asarray(i_out[0])
+                return d_out, i_out
+            d_out = np.full((m, k_int), np.inf, dtype=float)
+            i_out = np.full((m, k_int), -1, dtype=np.intp)
+            return (d_out[0], i_out[0]) if single else (d_out, i_out)
+
+        q_pts = self._query_points(p1_arr, wrapped=wrapped)
+        n_tree = len(self.owner)
+        if k_int == 1 or not self.periodic or n_tree == self.n:
+            k_eff = min(k_int, n_tree)
+            dists_raw, raw_idx = self.tree.query(
+                q_pts, k=k_eff, distance_upper_bound=bound
+            )
+            dists_arr = np.asarray(dists_raw, dtype=float)
+            idx_arr = np.asarray(raw_idx, dtype=np.intp)
+            valid = idx_arr < n_tree
+            mapped = np.full(idx_arr.shape, -1, dtype=np.intp)
+            if np.any(valid):
+                mapped[valid] = self.owner[idx_arr[valid]]
+            if k_int > k_eff:
+                d_pad = np.full((m, k_int), np.inf, dtype=float)
+                i_pad = np.full((m, k_int), -1, dtype=np.intp)
+                if k_eff == 1:
+                    d_pad[:, 0] = dists_arr
+                    i_pad[:, 0] = mapped
+                else:
+                    d_pad[:, :k_eff] = dists_arr
+                    i_pad[:, :k_eff] = mapped
+                dists_arr, mapped = d_pad, i_pad
+            if single:
+                return np.asarray(dists_arr[0]), np.asarray(mapped[0])
+            return dists_arr, mapped
+
+        k_probe = min(n_tree, max(k_int * 4, k_int + 8))
+        dists_raw, raw_idx = self.tree.query(
+            q_pts, k=k_probe, distance_upper_bound=bound
+        )
+        dists_2d = np.asarray(dists_raw, dtype=float).reshape(m, k_probe)
+        idx_2d = np.asarray(raw_idx, dtype=np.intp).reshape(m, k_probe)
+        d_out = np.full((m, k_int), np.inf, dtype=float)
+        i_out = np.full((m, k_int), -1, dtype=np.intp)
+        for row in range(m):
+            seen: set[int] = set()
+            filled = 0
+            for col in range(k_probe):
+                ridx = int(idx_2d[row, col])
+                if ridx >= n_tree:
+                    break
+                orig_j = int(self.owner[ridx])
+                if orig_j in seen:
+                    continue
+                seen.add(orig_j)
+                d_out[row, filled] = float(dists_2d[row, col])
+                i_out[row, filled] = orig_j
+                filled += 1
+                if filled == k_int:
+                    break
+        if single:
+            return d_out[0], i_out[0]
+        return d_out, i_out
 
     @overload
     def query_raw(

@@ -10,8 +10,9 @@ Conventions for AI coding agents working in this repository.
   history or discards changes. Announce index-only operations (such as
   `git rm --cached`) before running them.
 - **Reply in Chinese in conversation by default.** Everything written to the
-  repository is English: code, comments, docstrings, `AGENTS.md`, `README.md`
-  and the other Markdown files.
+  repository is English (code, comments, docstrings, `AGENTS.md`, `README.md`,
+  and `docs/en/`), except Simplified Chinese user documentation under
+  `docs/zh/`.
 - **Prefer the uv virtual environment** (`.venv`):
   - install / sync: `uv sync --all-groups`
   - run: `uv run pytest`, `uv run ruff check src`, `uv run adsorption-run ...`

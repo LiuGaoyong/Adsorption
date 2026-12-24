@@ -10,15 +10,19 @@ overcrowded configurations before expensive MLIP/DFT relaxations.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, MutableMapping
-from typing import Any, Literal
+from collections.abc import Mapping, MutableMapping, Sequence
+from typing import Any, ClassVar, Literal
 
+import arrayff.models.pairwise as _aff_pairwise
 import numpy as np
 from arrayff.models.pairwise import (
-    Mie,
-    PowerRepulsion,
-    adsorbate_strain_energy,
+    PairParameters,
+    PairwisePotential,
 )
+from arrayff.models.pairwise.forms import PairForm
+from arrayff.models.pairwise.lj import KIM_LJ_PARAMETERS
+from ase import Atoms
+from ase.data import covalent_radii
 
 from adsorption.base import (
     AdsorptionConfigurationFilterABC,
@@ -27,6 +31,326 @@ from adsorption.base import (
 )
 
 __all__ = ["AdsorbateStrainFilter"]
+
+
+class _FallbackPowerRepulsionForm(PairForm):
+    """Pure repulsive inverse-power form matching ``ArrayFF 0.4.2``."""
+
+    param_names = ("r0", "strength")
+    default_mixing: ClassVar[dict[str, str]] = {
+        "r0": "arithmetic",
+        "strength": "geometric",
+    }
+
+    def __init__(self, n: float = 3.0) -> None:
+        """Initialize the repulsive power exponent ``n``."""
+        n_f = float(n)
+        if not n_f > 0.0:
+            raise ValueError(f"PowerRepulsion requires n > 0, got {n}.")
+        self.n: int | float = int(n_f) if n_f.is_integer() else n_f
+        self.name = f"power_repulsion_{self.n}"
+
+    def _power(self, x: Any) -> Any:
+        if self.n == 3:
+            return x * x * x
+        if self.n == 6:
+            x2 = x * x
+            return x2 * x2 * x2
+        if self.n == 12:
+            x2 = x * x
+            x6 = x2 * x2 * x2
+            return x6 * x6
+        return x**self.n
+
+    def energy(self, r: Any, params: dict[str, Any]) -> Any:
+        """Return pair energy ``strength * (r0 / r) ** n``."""
+        return params["strength"] * self._power(params["r0"] / r)
+
+    def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
+        """Return radial derivative of the pair energy."""
+        val = self.energy(r, params)
+        return (-self.n) * val / r
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        """Return pair energy and its radial derivative."""
+        val = self.energy(r, params)
+        return val, (-self.n) * val / r
+
+
+class _FallbackPowerRepulsion(PairwisePotential):
+    """Compatibility ``PowerRepulsion`` built on ``arrayff 0.4.1``."""
+
+    name = "power_repulsion"
+
+    def __init__(
+        self,
+        *,
+        strength: float = 0.1,
+        cutoff: float = 6.0,
+        n: float = 3.0,
+        backend: str = "numpy",
+    ) -> None:
+        """Initialize shifted inverse-power repulsion potential."""
+        self.form = _FallbackPowerRepulsionForm(n=n)
+        self.n = self.form.n
+        super().__init__(float(cutoff), shift=True, backend=backend)
+        self.strength = float(strength)
+        self.mixing = {"r0": "arithmetic", "strength": "geometric"}
+
+    def element_parameters(self, elements: np.ndarray) -> PairParameters:
+        """Return per-element ``(r0, strength)`` parameters."""
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        mapped = self._map_elements(elements)
+        r0_arr = np.array(
+            [max(0.5, 2.0 * float(covalent_radii[int(z)])) for z in mapped],
+            dtype=float,
+        )
+        str_arr = np.full(len(mapped), self.strength, dtype=float)
+        params = PairParameters(
+            elements=np.asarray(elements, dtype=np.int64),
+            values={
+                "r0": self._to_backend(r0_arr),
+                "strength": self._to_backend(str_arr),
+            },
+            mixing=self.mixing,
+            cutoff=None,
+        )
+        self._param_cache[key] = params
+        return params
+
+
+class _FallbackGeneralizedLJ(PairForm):
+    """Generalized LJ ``(m, n)`` form accepting float exponents."""
+
+    param_names = ("r0", "depth")
+    default_mixing: ClassVar[dict[str, str]] = {
+        "r0": "arithmetic",
+        "depth": "geometric",
+    }
+
+    def __init__(self, m: float = 12.0, n: float = 6.0) -> None:
+        """Initialize generalized LJ exponents ``0 < n < m``."""
+        m_f = float(m)
+        n_f = float(n)
+        if not 0.0 < n_f < m_f:
+            raise ValueError("GeneralizedLJ requires 0 < n < m")
+        self.m: int | float = int(m_f) if m_f.is_integer() else m_f
+        self.n: int | float = int(n_f) if n_f.is_integer() else n_f
+        self.name = f"lj{self.m}-{self.n}"
+
+    def _powers(self, x: Any) -> tuple[Any, Any]:
+        if self.m == 12 and self.n == 6:
+            x2 = x * x
+            x6 = x2 * x2 * x2
+            return x6 * x6, x6
+        if self.m == 9 and self.n == 3:
+            x3 = x * x * x
+            return x3 * x3 * x3, x3
+        return x**self.m, x**self.n
+
+    def energy(self, r: Any, params: dict[str, Any]) -> Any:
+        """Return pair energy."""
+        xm, xn = self._powers(params["r0"] / r)
+        inv_diff = 1.0 / (self.m - self.n)
+        return params["depth"] * (
+            (self.n * inv_diff) * xm - (self.m * inv_diff) * xn
+        )
+
+    def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
+        """Return radial derivative of the pair energy."""
+        xm, xn = self._powers(params["r0"] / r)
+        factor = self.m * self.n / (self.m - self.n)
+        return -params["depth"] * factor * (xm - xn) / r
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        """Return pair energy and its radial derivative."""
+        xm, xn = self._powers(params["r0"] / r)
+        depth = params["depth"]
+        inv_diff = 1.0 / (self.m - self.n)
+        val = depth * ((self.n * inv_diff) * xm - (self.m * inv_diff) * xn)
+        deriv = -depth * (self.m * self.n * inv_diff) * (xm - xn) / r
+        return val, deriv
+
+
+class _FallbackMie(PairwisePotential):
+    """Compatibility OpenKIM ``Mie`` potential built on ``arrayff 0.4.1``."""
+
+    name = "mie"
+
+    def __init__(
+        self,
+        *,
+        m: float = 12.0,
+        n: float = 6.0,
+        backend: str = "numpy",
+    ) -> None:
+        """Initialize generalized Mie ``(m, n)`` potential with KIM radii."""
+        self.form = _FallbackGeneralizedLJ(m=m, n=n)
+        self.m = self.form.m
+        self.n = self.form.n
+        self._sigma_to_r0 = float(
+            (self.m / self.n) ** (1.0 / (self.m - self.n))
+        )
+        max_cutoff = max(c for c, _, _ in KIM_LJ_PARAMETERS.values())
+        super().__init__(max_cutoff, shift=True, backend=backend)
+        self.mixing = {
+            "r0": "arithmetic",
+            "depth": "geometric",
+            "cutoff": "arithmetic",
+        }
+
+    def _cutoff_for(self, atoms: Any) -> float:
+        numbers = self._map_elements(
+            np.unique(np.asarray(atoms.numbers, dtype=np.int64))
+        )
+        try:
+            return max(KIM_LJ_PARAMETERS[int(z)][0] for z in numbers)
+        except (KeyError, ValueError):
+            return self.cutoff
+
+    def element_parameters(self, elements: np.ndarray) -> PairParameters:
+        """Return OpenKIM per-element ``(r0, depth, cutoff)`` parameters."""
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        mapped = self._map_elements(elements)
+        try:
+            rows = [KIM_LJ_PARAMETERS[int(z)] for z in mapped]
+        except KeyError as exc:
+            raise KeyError(
+                f"No KIM parameters for Z={exc.args[0]}"
+            ) from None
+        cutoff_arr = np.array([row[0] for row in rows], dtype=float)
+        depth_arr = np.array([row[1] for row in rows], dtype=float)
+        r0_arr = self._sigma_to_r0 * np.array(
+            [row[2] for row in rows], dtype=float
+        )
+        params = PairParameters(
+            elements=np.asarray(elements, dtype=np.int64),
+            values={
+                "r0": self._to_backend(r0_arr),
+                "depth": self._to_backend(depth_arr),
+            },
+            mixing=self.mixing,
+            cutoff=self._to_backend(cutoff_arr),
+        )
+        self._param_cache[key] = params
+        return params
+
+
+def _fallback_adsorbate_strain_energy(
+    atoms: Atoms,
+    is_adsorbate: Sequence[bool] | np.ndarray,
+    potential: Any,
+    *,
+    adsorbate_groups: Sequence[Sequence[int]] | None = None,
+) -> float:
+    """Compute lateral adsorbate strain energy on ``arrayff 0.4.1``."""
+    mask = np.asarray(is_adsorbate, dtype=bool).reshape(-1)
+    if len(mask) != len(atoms):
+        raise ValueError(
+            f"is_adsorbate length {len(mask)} does not match "
+            f"len(atoms)={len(atoms)}."
+        )
+    ads_idx = np.flatnonzero(mask)
+    if ads_idx.size == 0:
+        return 0.0
+    ads_sub = atoms[ads_idx]
+    ads_sub.calc = None
+    total_e = float(potential.energy(ads_sub))
+    if adsorbate_groups is None:
+        return total_e
+    self_e = 0.0
+    for grp in adsorbate_groups:
+        idx = np.asarray(grp, dtype=int).reshape(-1)
+        if idx.size == 0:
+            continue
+        mol = atoms[idx]
+        mol.calc = None
+        mol.set_pbc(False)
+        self_e += float(potential.energy(mol))
+    return total_e - self_e
+
+
+def _build_strain_potential(
+    model: Literal["power_repulsion", "mie"],
+    *,
+    exponent: float,
+    m_exponent: float,
+    strength: float,
+    cutoff: float,
+    force_fallback: bool = False,
+) -> Any:
+    """Build native ``ArrayFF`` strain potential or ``0.4.1`` fallback."""
+    if model == "mie":
+        rep_val = (
+            float(exponent)
+            if float(exponent) > float(m_exponent)
+            else 12.0
+        )
+        mie_cls: Any = (
+            None if force_fallback else getattr(_aff_pairwise, "Mie", None)
+        )
+        if mie_cls is not None:
+            return mie_cls(m=rep_val, n=float(m_exponent), backend="numpy")
+        return _FallbackMie(m=rep_val, n=float(m_exponent), backend="numpy")
+    rep_cls = (
+        None
+        if force_fallback
+        else getattr(_aff_pairwise, "PowerRepulsion", None)
+    )
+    if rep_cls is not None:
+        return rep_cls(
+            strength=float(strength),
+            cutoff=float(cutoff),
+            n=float(exponent),
+            backend="numpy",
+        )
+    return _FallbackPowerRepulsion(
+        strength=float(strength),
+        cutoff=float(cutoff),
+        n=float(exponent),
+        backend="numpy",
+    )
+
+
+def _compute_strain_energy(
+    atoms: Atoms,
+    ads_mask: np.ndarray,
+    *,
+    potential: Any,
+    adsorbate_groups: Sequence[Sequence[int]] | None,
+    force_fallback: bool = False,
+) -> float:
+    """Delegate to native ``adsorbate_strain_energy`` when available."""
+    native_fn: Any = (
+        None
+        if force_fallback
+        else getattr(_aff_pairwise, "adsorbate_strain_energy", None)
+    )
+    if native_fn is not None:
+        return float(
+            native_fn(
+                atoms,
+                ads_mask,
+                potential=potential,
+                adsorbate_groups=adsorbate_groups,
+            )
+        )
+    return _fallback_adsorbate_strain_energy(
+        atoms,
+        ads_mask,
+        potential,
+        adsorbate_groups=adsorbate_groups,
+    )
 
 
 class AdsorbateStrainFilter(AdsorptionConfigurationFilterABC):
@@ -98,23 +422,13 @@ class AdsorbateStrainFilter(AdsorptionConfigurationFilterABC):
         self.cutoff = float(cutoff)
         if potential is not None:
             self.potential = potential
-        elif model == "mie":
-            rep_val = (
-                float(exponent)
-                if float(exponent) > float(m_exponent)
-                else 12.0
-            )
-            self.potential = Mie(
-                m=rep_val,
-                n=float(m_exponent),
-                backend="numpy",
-            )
         else:
-            self.potential = PowerRepulsion(
-                strength=float(strength),
-                cutoff=float(cutoff),
-                n=float(exponent),
-                backend="numpy",
+            self.potential = _build_strain_potential(
+                model,
+                exponent=self.exponent,
+                m_exponent=self.m_exponent,
+                strength=self.strength,
+                cutoff=self.cutoff,
             )
 
     def _evaluate(self, trial: Trial) -> Verdict:
@@ -124,13 +438,11 @@ class AdsorbateStrainFilter(AdsorptionConfigurationFilterABC):
         ads_mask = np.zeros(len(atoms), dtype=bool)
         ads_mask[n_clean:] = True
         groups = trial.adsorbate_groups
-        e_strain = float(
-            adsorbate_strain_energy(
-                atoms,
-                ads_mask,
-                potential=self.potential,
-                adsorbate_groups=groups,
-            )
+        e_strain = _compute_strain_energy(
+            atoms,
+            ads_mask,
+            potential=self.potential,
+            adsorbate_groups=groups,
         )
         if not np.isfinite(e_strain):
             return Verdict(False, e_strain, "nan", None)

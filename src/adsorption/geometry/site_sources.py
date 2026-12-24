@@ -382,6 +382,25 @@ def _graphatoms_system(
     )
 
 
+_SITE_CORE_SUPPORTS_RESPECT_TAGS: dict[type[Any], bool] = {}
+
+
+def _supports_respect_tags(system_cls: type[Any]) -> bool:
+    """Return whether ``system_cls.get_site_core_idx`` accepts respect_tags."""
+    cached = _SITE_CORE_SUPPORTS_RESPECT_TAGS.get(system_cls)
+    if cached is not None:
+        return cached
+    import inspect  # noqa: PLC0415
+
+    try:
+        sig = inspect.signature(system_cls.get_site_core_idx)
+        supported = "respect_tags" in sig.parameters
+    except (AttributeError, TypeError, ValueError):
+        supported = False
+    _SITE_CORE_SUPPORTS_RESPECT_TAGS[system_cls] = supported
+    return supported
+
+
 def _unique_cores(
     system: System,
     max_ncore: int,
@@ -392,14 +411,17 @@ def _unique_cores(
     respect_tags: bool = False,
 ) -> tuple[list[tuple[int, ...]], list[int]]:
     """Return symmetry-unique site cores and their orbit multiplicities."""
-    idx_rows, counts, _ = system.get_site_core_idx(
-        max_ncore=int(max_ncore),
-        active=active,
-        reduce_method=reduce_method,
-        return_orbits=True,
-        exclude_adsorbate_atoms=bool(exclude_adsorbate_atoms),
-        respect_tags=bool(respect_tags),
-    )
+    call_kwargs: dict[str, Any] = {
+        "max_ncore": int(max_ncore),
+        "active": active,
+        "reduce_method": reduce_method,
+        "return_orbits": True,
+        "exclude_adsorbate_atoms": bool(exclude_adsorbate_atoms),
+    }
+    if _supports_respect_tags(type(system)):
+        call_kwargs["respect_tags"] = bool(respect_tags)
+    get_idx: Any = system.get_site_core_idx
+    idx_rows, counts, _ = get_idx(**call_kwargs)
     arr = np.asarray(idx_rows, dtype=int)
     if arr.size == 0:
         return [], []

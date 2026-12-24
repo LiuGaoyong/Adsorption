@@ -11,12 +11,12 @@ Lennard-Jones energies. Both only remove: neither ranks candidates.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 from arrayff.interfaces.ase import ArrayFFCalculator
-from arrayff.models.pairwise import KIM_LJ_PARAMETERS
+from arrayff.models.pairwise.lj import KIM_LJ_PARAMETERS
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.constraints import FixAtoms
@@ -453,14 +453,15 @@ class RigidSubstrateAdsorbateCalculator(Calculator):
     def calculate(
         self,
         atoms: Atoms | None = None,
-        properties: tuple[str, ...] = ("energy",),
+        properties: Sequence[str] | None = None,
         system_changes: list[str] | None = None,
     ) -> None:
         """Evaluate total LJ energy and adsorbate forces."""
+        props = ("energy",) if properties is None else properties
         if atoms is not None:
             self.atoms = atoms
-        super().calculate(atoms, properties, system_changes)
-        need_forces = "forces" in properties
+        super().calculate(atoms, props, system_changes)
+        need_forces = "forces" in props
         energy, forces = self._evaluator.energy_forces_adsorbate(
             self._block,
             self.atoms.positions,
@@ -490,14 +491,15 @@ class RigidSubstrateLJCalculator(Calculator):
     def calculate(
         self,
         atoms: Atoms | None = None,
-        properties: tuple[str, ...] = ("energy",),
+        properties: Sequence[str] | None = None,
         system_changes: list[str] | None = None,
     ) -> None:
         """Evaluate energy and/or forces for the current structure."""
+        props = ("energy",) if properties is None else properties
         if atoms is not None:
             self.atoms = atoms
-        super().calculate(atoms, properties, system_changes)
-        need_forces = "forces" in properties
+        super().calculate(atoms, props, system_changes)
+        need_forces = "forces" in props
         energy, forces = self._evaluator.energy_forces(
             self.atoms, self._n_substrate, need_forces=need_forces
         )
@@ -522,7 +524,7 @@ class LennardJonesScreenFilter(EnergyFilter):
         *,
         reject_on_unconverged: bool = True,
         e_bind_cut: float = 0.0,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         """Store the evaluator and the acceptance policy.
 
@@ -580,7 +582,7 @@ class LennardJonesEnergyFilter(OptimizedEnergyFilter):
         fix_substrate: bool = True,
         fix_adsorbate_bonds: bool = True,
         reject_on_unconverged: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         """Store the evaluator and the acceptance policy.
 

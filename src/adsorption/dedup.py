@@ -33,7 +33,11 @@ from typing import Any, Literal
 import numpy as np
 from ase import Atoms
 
-from adsorption._bliss import BondRule, fast_bliss_key
+from adsorption._bliss import (
+    BondRule,
+    call_local_adsorption_key,
+    fast_bliss_key,
+)
 from adsorption.base import Trial, Verdict, canonical_key
 
 __all__ = [
@@ -167,8 +171,6 @@ def local_bliss_key(
     Raises:
         ValueError: If ``n_substrate`` cannot be determined or is out of range.
     """
-    from graphatoms import local_adsorption_key  # noqa: PLC0415
-
     rule = BondRule.from_config(bonds)
     ref = _cached_reference(
         reference_substrate, rule, pair_overrides=pair_overrides
@@ -187,7 +189,7 @@ def local_bliss_key(
             "n_substrate must be provided in (0, len(atoms)), got "
             f"{resolved_n!r} for len(atoms)={len(atoms)}."
         )
-    key = local_adsorption_key(
+    return call_local_adsorption_key(
         atoms,
         is_adsorbate=int(resolved_n),
         reference=ref,
@@ -202,7 +204,6 @@ def local_bliss_key(
         method=method,
         parse_bonds=rule.to_parse_bonds(),
     )
-    return str(key)
 
 
 def bliss_key(

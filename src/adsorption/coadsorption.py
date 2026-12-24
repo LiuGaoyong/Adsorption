@@ -28,6 +28,7 @@ from typing import Any, Literal
 import numpy as np
 from ase import Atoms
 
+from adsorption._bliss import supports_local_key_option
 from adsorption.analysis.basins import classify_motifs_and_basins
 from adsorption.analysis.ensemble import (
     BoltzmannEnsembleResult,
@@ -134,7 +135,7 @@ class SequentialAdsorptionRunner:
         tau_e: float = 0.02,
         temperature: float = 300.0,
         drop_desorbed: bool = True,
-        distinguish_inter_adsorbate_hbond: bool = True,
+        distinguish_inter_adsorbate_hbond: bool | None = None,
     ) -> None:
         """Configure the sequential co-adsorption campaign.
 
@@ -165,6 +166,8 @@ class SequentialAdsorptionRunner:
             drop_desorbed: Exclude desorbed structures from retained parents.
             distinguish_inter_adsorbate_hbond: Separate inter-adsorbate from
                 adsorbate-substrate hydrogen bonds in motif classification.
+                Defaults to ``True`` when supported by the installed
+                ``graphatoms`` version and ``False`` otherwise.
         """
         if not isinstance(clean_substrate, Atoms) or len(clean_substrate) == 0:
             raise ValueError("clean_substrate must be a non-empty ase.Atoms.")
@@ -215,9 +218,14 @@ class SequentialAdsorptionRunner:
         self.tau_e = float(tau_e)
         self.temperature = float(temperature)
         self.drop_desorbed = bool(drop_desorbed)
-        self.distinguish_inter_adsorbate_hbond = bool(
-            distinguish_inter_adsorbate_hbond
-        )
+        if distinguish_inter_adsorbate_hbond is None:
+            self.distinguish_inter_adsorbate_hbond = supports_local_key_option(
+                "distinguish_inter_adsorbate_hbond"
+            )
+        else:
+            self.distinguish_inter_adsorbate_hbond = bool(
+                distinguish_inter_adsorbate_hbond
+            )
 
     def _get_calculator(self) -> Any:
         if self._calculator is not None:

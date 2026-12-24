@@ -221,9 +221,15 @@ class AdsorptionPoseProposal:
         weight: float = 1.0,
     ) -> Any:
         """Return an ``arrayff.mc.MoleculeInsertDeleteMove`` wired to self."""
-        from arrayff.mc import MoleculeInsertDeleteMove  # noqa: PLC0415
+        import arrayff.mc as aff_mc  # noqa: PLC0415
 
-        return MoleculeInsertDeleteMove(
+        move_cls = getattr(aff_mc, "MoleculeInsertDeleteMove", None)
+        if move_cls is None:
+            raise ImportError(
+                "AdsorptionPoseProposal.as_move() requires arrayff>=0.4.2 "
+                "(arrayff.mc.MoleculeInsertDeleteMove is unavailable)."
+            )
+        return move_cls(
             self.template,
             chemical_potential=chemical_potential,
             de_broglie=de_broglie,

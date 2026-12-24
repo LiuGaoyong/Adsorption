@@ -1,0 +1,159 @@
+site_name: Adsorption
+site_url: https://liugaoyong.github.io/Adsorption/
+site_description: Deterministic adsorption configuration enumeration, zero-Atoms screening, exchange-symmetric deduplication, sequential co-adsorption, Boltzmann ensemble thermodynamics, and scalable MLIP relaxation.
+site_author: LiuGaoyong
+repo_url: https://github.com/LiuGaoyong/Adsorption
+repo_name: LiuGaoyong/Adsorption
+copyright: "Copyright &copy; 2025-2026 LiuGaoyong — GPL-3.0-or-later"
+
+docs_dir: docs
+site_dir: site
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+  - autorefs:
+      resolve_closest: true
+  - i18n:
+      docs_structure: folder
+      fallback_to_default: true
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: zh
+          name: 简体中文
+          build: true
+          site_name: Adsorption 中文文档
+          site_description: 面向表面与团簇体系的确定性吸附构型枚举、零 Atoms 批量筛选、交换对称去重、顺序共吸附、Boltzmann 系综热力学与可扩展机器学习势弛豫工具库。
+          nav_translations:
+            Home: 首页
+            Getting Started: 快速开始
+            Installation: 安装指南
+            Quick Start: 快速上手
+            CLI & Campaign Runner: 命令行与任务运行器
+            User Guide: 用户指南
+            Sites, Orientations & Sampling Ladder: 位点、取向与采样阶梯
+            Screening, Strain & Deduplication: 批量筛选、应变过滤与去重
+            Co-Adsorption, Ensembles & GCMC: 顺序共吸附、系综热力学与 GCMC
+            MLIP Relaxation, Analysis & HPC: 机器学习势弛豫、分析与 HPC 并行
+            Examples: 使用示例
+            Overview: 示例总览
+            Gallery & DFT Reference Workflows: 案例库与 DFT 基准工作流
+            API Reference: API 参考
+            API Overview: API 总览
+            Generation & Geometry: 构型生成与几何（generate / geometry）
+            Pipeline, Filters & Deduplication: 流水线、筛选与去重（base / filters / dedup）
+            Co-Adsorption, Analysis, Relaxation & GCMC: 共吸附、分析、弛豫与 GCMC
+            Developer & Release: 开发者与发布
+            Release & GitHub Pages: 发布与 GitHub Pages 指南
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: false
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_javascript:
+  - assets/javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/LiuGaoyong/Adsorption
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/adsorption/
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quick Start: getting-started/quickstart.md
+      - CLI & Campaign Runner: getting-started/cli.md
+  - User Guide:
+      - Sites, Orientations & Sampling Ladder: user-guide/generation-and-sites.md
+      - Screening, Strain & Deduplication: user-guide/filtering-and-dedup.md
+      - Co-Adsorption, Ensembles & GCMC: user-guide/coadsorption-and-ensemble.md
+      - MLIP Relaxation, Analysis & HPC: user-guide/relaxation-and-hpc.md
+  - Examples:
+      - Overview: examples/index.md
+      - Gallery & DFT Reference Workflows: examples/workflows.md
+  - API Reference:
+      - API Overview: api/index.md
+      - Generation & Geometry: api/generate-and-geometry.md
+      - Pipeline, Filters & Deduplication: api/filters-and-dedup.md
+      - Co-Adsorption, Analysis, Relaxation & GCMC: api/coadsorption-analysis-and-mc.md
+  - Developer & Release:
+      - Release & GitHub Pages: developer/release-and-pages.md

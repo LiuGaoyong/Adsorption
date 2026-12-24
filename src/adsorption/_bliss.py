@@ -12,15 +12,22 @@ the bonds and distances in one pass.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import inspect
 from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
 from ase.data import covalent_radii
 
-__all__ = ["BondRule", "fast_bliss_key"]
+__all__ = [
+    "BondRule",
+    "call_local_adsorption_key",
+    "call_local_adsorption_keys",
+    "fast_bliss_key",
+    "supports_local_key_option",
+]
 
 
 @dataclass(frozen=True)
@@ -325,3 +332,173 @@ def fast_bliss_key(
     return system.get_canonical_key(
         method, distance_digits=dist_digits, distance_mode=distance_mode
     )
+
+
+_LOCAL_KEY_PARAM_CACHE: dict[int, frozenset[str]] = {}
+
+
+def _supported_params(fn: Callable[..., Any]) -> frozenset[str]:
+    """Return cached keyword parameter names accepted by ``fn``."""
+    fn_id = id(fn)
+    cached = _LOCAL_KEY_PARAM_CACHE.get(fn_id)
+    if cached is not None:
+        return cached
+    try:
+        sig = inspect.signature(fn)
+        names = frozenset(sig.parameters.keys())
+    except (TypeError, ValueError):
+        names = frozenset()
+    if len(_LOCAL_KEY_PARAM_CACHE) >= 32:
+        _LOCAL_KEY_PARAM_CACHE.clear()
+    _LOCAL_KEY_PARAM_CACHE[fn_id] = names
+    return names
+
+
+def supports_local_key_option(option: str) -> bool:
+    """Return whether installed ``graphatoms`` accepts ``option``."""
+    from graphatoms import (  # noqa: PLC0415
+        local_adsorption_key,
+        local_adsorption_keys,
+    )
+
+    return option in _supported_params(
+        local_adsorption_key
+    ) and option in _supported_params(local_adsorption_keys)
+
+
+def _build_local_key_kwargs(
+    fn: Callable[..., Any],
+    *,
+    is_adsorbate: int,
+    reference: Any,
+    substrate_color: Literal["wl", "cn", "element"],
+    include_hbonds: bool,
+    hbond_min_angle: float | None,
+    distinguish_inter_adsorbate_hbond: bool,
+    detect_reconstruction: bool,
+    reconstruction_disp_threshold: float | None,
+    substrate_bonds: Literal["reference", "actual"],
+    pair_overrides: Mapping[tuple[int, int], float] | None,
+    method: Literal["bliss", "nauty", "wl"],
+    parse_bonds: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Assemble ``local_adsorption_key(s)`` kwargs compatible with 4.2.0+."""
+    supported = _supported_params(fn)
+    kwargs: dict[str, Any] = {
+        "is_adsorbate": int(is_adsorbate),
+        "reference": reference,
+        "substrate_color": substrate_color,
+        "include_hbonds": include_hbonds,
+        "hbond_min_angle": hbond_min_angle,
+        "pair_overrides": pair_overrides,
+        "method": method,
+        "parse_bonds": parse_bonds,
+    }
+    optional_421: list[tuple[str, Any, Any]] = [
+        (
+            "distinguish_inter_adsorbate_hbond",
+            bool(distinguish_inter_adsorbate_hbond),
+            False,
+        ),
+        ("detect_reconstruction", bool(detect_reconstruction), False),
+        ("substrate_bonds", substrate_bonds, "reference"),
+    ]
+    if reconstruction_disp_threshold is not None:
+        optional_421.append(
+            (
+                "reconstruction_disp_threshold",
+                float(reconstruction_disp_threshold),
+                0.5,
+            )
+        )
+    for name, value, default in optional_421:
+        if name in supported:
+            kwargs[name] = value
+        elif value != default:
+            raise NotImplementedError(
+                f"Option {name}={value!r} requires graphatoms>=4.2.1."
+            )
+    return kwargs
+
+
+def call_local_adsorption_key(
+    atoms: Atoms,
+    *,
+    is_adsorbate: int,
+    reference: Any = None,
+    substrate_color: Literal["wl", "cn", "element"] = "wl",
+    include_hbonds: bool = True,
+    hbond_min_angle: float | None = None,
+    distinguish_inter_adsorbate_hbond: bool = False,
+    detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
+    substrate_bonds: Literal["reference", "actual"] = "reference",
+    pair_overrides: Mapping[tuple[int, int], float] | None = None,
+    method: Literal["bliss", "nauty", "wl"] = "bliss",
+    parse_bonds: Mapping[str, Any],
+    _fn: Callable[..., Any] | None = None,
+) -> str:
+    """Invoke ``graphatoms.local_adsorption_key`` compatibly on 4.2.0+."""
+    if _fn is None:
+        from graphatoms import local_adsorption_key  # noqa: PLC0415
+
+        fn: Callable[..., Any] = local_adsorption_key
+    else:
+        fn = _fn
+    kwargs = _build_local_key_kwargs(
+        fn,
+        is_adsorbate=is_adsorbate,
+        reference=reference,
+        substrate_color=substrate_color,
+        include_hbonds=include_hbonds,
+        hbond_min_angle=hbond_min_angle,
+        distinguish_inter_adsorbate_hbond=distinguish_inter_adsorbate_hbond,
+        detect_reconstruction=detect_reconstruction,
+        reconstruction_disp_threshold=reconstruction_disp_threshold,
+        substrate_bonds=substrate_bonds,
+        pair_overrides=pair_overrides,
+        method=method,
+        parse_bonds=parse_bonds,
+    )
+    return str(fn(atoms, **kwargs))
+
+
+def call_local_adsorption_keys(
+    structures: Sequence[Atoms],
+    *,
+    is_adsorbate: int,
+    reference: Any = None,
+    substrate_color: Literal["wl", "cn", "element"] = "wl",
+    include_hbonds: bool = True,
+    hbond_min_angle: float | None = None,
+    distinguish_inter_adsorbate_hbond: bool = False,
+    detect_reconstruction: bool = False,
+    substrate_bonds: Literal["reference", "actual"] = "reference",
+    pair_overrides: Mapping[tuple[int, int], float] | None = None,
+    method: Literal["bliss", "nauty", "wl"] = "bliss",
+    parse_bonds: Mapping[str, Any],
+    _fn: Callable[..., Any] | None = None,
+) -> list[str]:
+    """Invoke ``graphatoms.local_adsorption_keys`` compatibly on 4.2.0+."""
+    if _fn is None:
+        from graphatoms import local_adsorption_keys  # noqa: PLC0415
+
+        fn: Callable[..., Any] = local_adsorption_keys
+    else:
+        fn = _fn
+    kwargs = _build_local_key_kwargs(
+        fn,
+        is_adsorbate=is_adsorbate,
+        reference=reference,
+        substrate_color=substrate_color,
+        include_hbonds=include_hbonds,
+        hbond_min_angle=hbond_min_angle,
+        distinguish_inter_adsorbate_hbond=distinguish_inter_adsorbate_hbond,
+        detect_reconstruction=detect_reconstruction,
+        reconstruction_disp_threshold=None,
+        substrate_bonds=substrate_bonds,
+        pair_overrides=pair_overrides,
+        method=method,
+        parse_bonds=parse_bonds,
+    )
+    return [str(k) for k in fn(structures, **kwargs)]

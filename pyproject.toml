@@ -4,8 +4,10 @@ build-backend = "uv_build"
 
 [project.urls]
 Homepage = "https://github.com/LiuGaoyong/Adsorption"
+Documentation = "https://liugaoyong.github.io/Adsorption/"
 Repository = "https://github.com/LiuGaoyong/Adsorption"
 Issues = "https://github.com/LiuGaoyong/Adsorption/issues/"
+Changelog = "https://github.com/LiuGaoyong/Adsorption/blob/main/CHANGELOG.md"
 
 [project]
 name = "adsorption"
@@ -39,7 +41,13 @@ dependencies = [
 
 [project.optional-dependencies]
 nequip = ["nequip>=0.17.0"]
-docs = ["python-docx>=1.1"]
+docs = [
+    "python-docx>=1.1",
+    "mkdocs>=1.6,<2.0",
+    "mkdocs-material>=9.5",
+    "mkdocs-static-i18n>=1.2",
+    "mkdocstrings[python]>=0.26",
+]
 ray = ["ray>=2.50"]
 dask = ["dask>=2024.1", "distributed>=2024.1"]
 dask-mpi = [

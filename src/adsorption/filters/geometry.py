@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 import numpy as np
 from arrayff.neighbors import distance_pairs
-from arrayff.models.pairwise import KIM_LJ_PARAMETERS
+from arrayff.models.pairwise.lj import KIM_LJ_PARAMETERS
 
 from adsorption.base import (
     AdsorptionConfigurationFilterABC,
@@ -178,7 +178,7 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         sigma: Mapping[int, float] | None = None,
         record_key: bool = False,
         key_cutoff: float = 5.0,
-        **kw,
+        **kw: Any,
     ) -> None:
         """Store the parameter table and verify the internal bound.
 
