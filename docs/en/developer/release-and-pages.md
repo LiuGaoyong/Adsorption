@@ -50,9 +50,10 @@ and package releases into three non-overlapping workflows:
   - Runs on pushes to `main` and pull requests (automatically skipping
     doc-only changes via `paths-ignore`: `docs/**`, `mkdocs.yml`,
     `.github/workflows/docs.yml`, `**/*.md`), on manual `workflow_dispatch`,
-    and via `workflow_call` when invoked as a release gate from `publish.yml`.
+    and via `workflow_call` when invoked as a release gate from `wheel.yml`.
   - Runs 4 parallel jobs: `lint` (`ruff check src benchmarks`, `uv lock --check`),
-    `typecheck` (`pyright`), `test` (Ubuntu/macOS × Python 3.12/3.13), and
+    `typecheck` (`pyright`), `test` (Ubuntu × Python 3.12/3.13, plus optional
+    `test_macos` on manual `workflow_dispatch`), and
     `minimal` (hard dependencies only, verifying optional extras skip cleanly).
 - **Bilingual Documentation (`docs.yml`)**:
   - Runs strict `mkdocs build --strict` plus rendered-HTML icon/math/directive
@@ -62,7 +63,7 @@ and package releases into three non-overlapping workflows:
   - Automatically builds and deploys GitHub Pages on `main` pushes matching
     those paths, any `v*` tag push, GitHub Release publication, or manual
     `workflow_dispatch`.
-- **Build & Release (`publish.yml`)**:
+- **Build & Release (`wheel.yml`)**:
   - Triggered only on `v*` tag pushes and manual `workflow_dispatch` dry-run
     builds.
   - Gates tag releases on the full `pytest.yml` suite and `check_tag`
@@ -90,6 +91,6 @@ and package releases into three non-overlapping workflows:
    uv run pytest -n auto
    NO_MKDOCS_2_WARNING=1 uv run --isolated --frozen --extra docs --no-dev mkdocs build --strict
    ```
-5. Push tag `vX.Y.Z`: `publish.yml` runs the `pytest.yml` gate and publishes
+5. Push tag `vX.Y.Z`: `wheel.yml` runs the `pytest.yml` gate and publishes
    PyPI + conda + GitHub Release artifacts, while `docs.yml` refreshes
    <https://liugaoyong.github.io/Adsorption/>.

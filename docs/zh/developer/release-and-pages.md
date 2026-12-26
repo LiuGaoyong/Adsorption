@@ -37,12 +37,12 @@ NO_MKDOCS_2_WARNING=1 uv run --isolated --frozen --extra docs --no-dev mkdocs bu
 ## 自动化 CI/CD 三工作流触发矩阵
 
 - **代码质量与测试门禁（`pytest.yml`）**：
-  - 在推送 `main` 与 Pull Request 时运行（通过 `paths-ignore` 自动跳过 `docs/**`、`mkdocs.yml`、`.github/workflows/docs.yml` 与 `**/*.md` 改动），同时支持手动 `workflow_dispatch` 以及由 `publish.yml` 经 `workflow_call` 复用为发版前置门禁。
-  - 并行运行 4 个作业：`lint`（`ruff check src benchmarks` 与 `uv lock --check`）、`typecheck`（Pyright）、`test`（Ubuntu/macOS × Python 3.12/3.13）与 `minimal`（仅安装核心硬依赖，确保可选扩展测试优雅跳过）。
+  - 在推送 `main` 与 Pull Request 时运行（通过 `paths-ignore` 自动跳过 `docs/**`、`mkdocs.yml`、`.github/workflows/docs.yml` 与 `**/*.md` 改动），同时支持手动 `workflow_dispatch` 以及由 `wheel.yml` 经 `workflow_call` 复用为发版前置门禁。
+  - 并行运行 4 个作业：`lint`（`ruff check src benchmarks` 与 `uv lock --check`）、`typecheck`（Pyright）、`test`（Ubuntu × Python 3.12/3.13，另在 `workflow_dispatch` 时可选执行 `test_macos`）与 `minimal`（仅安装核心硬依赖，确保可选扩展测试优雅跳过）。
 - **双语文档校验与发布（`docs.yml`）**：
   - PR 触及 `docs/**`、`mkdocs.yml`、`src/adsorption/**/*.py`、`pyproject.toml` 或 `.github/workflows/docs.yml` 时执行 `mkdocs build --strict` 与渲染 HTML 图标/公式/指令校验（仅构建不部署）；
   - 推送 `main`（同路径）、推送任意 `v*` 标签、发布 GitHub Release 或手动 `workflow_dispatch` 时自动部署至 GitHub Pages。
-- **打包与发版（`publish.yml`）**：
+- **打包与发版（`wheel.yml`）**：
   - 仅由 `v*` 标签推送（以及手动 `workflow_dispatch` 干跑打包校验）触发，不再在普通 PR/推送上重复触发 `pytest.yml`；
   - 发版前自动串联 `pytest.yml` 全量门禁与 `check_tag`（校验标签 `vX.Y.Z` 与 `pyproject.toml` 版本号严格一致），通过后构建 wheel/sdist 与 conda 包、经由 Trusted Publishing 发布 PyPI 并通过原生 `gh release` 创建/更新 GitHub Release。
 
@@ -64,4 +64,4 @@ NO_MKDOCS_2_WARNING=1 uv run --isolated --frozen --extra docs --no-dev mkdocs bu
    uv run pytest -n auto
    NO_MKDOCS_2_WARNING=1 uv run --isolated --frozen --extra docs --no-dev mkdocs build --strict
    ```
-5. 推送 `vX.Y.Z` 标签：`publish.yml` 自动完成测试门禁、PyPI 与 GitHub Release 发布，`docs.yml` 同步刷新 <https://liugaoyong.github.io/Adsorption/>。
+5. 推送 `vX.Y.Z` 标签：`wheel.yml` 自动完成测试门禁、PyPI 与 GitHub Release 发布，`docs.yml` 同步刷新 <https://liugaoyong.github.io/Adsorption/>。
