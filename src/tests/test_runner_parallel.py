@@ -756,56 +756,77 @@ def test_worker_factory_shm_strips_substrate_arrays() -> None:
 
 
 def test_parallel_tail_basin_dedup_matches_serial(tmp_path: Path) -> None:
-    """Deferred tail BasinDeduplicator under joblib matches serial run."""
-    cfg_base: dict[str, Any] = {
-        "substrate": {
-            "_target_": "ase.build.fcc111",
-            "symbol": "Cu",
-            "size": [2, 2, 3],
-            "vacuum": 8.0,
-        },
-        "adsorbate": {"_target_": "ase.build.molecule", "name": "CO"},
-        "sites": "auto",
-        "protocol": {"n_oa": 4, "n_rot": 2, "n_d": 2, "hemisphere": True},
-        "filters": [
-            {"_target_": "adsorption.filters.GeometryFilter"},
+    """Tail BasinDeduplicator under joblib matches serial and strips meta."""
+    for label, dedup_cfg in (
+        (
+            "bondlist",
             {
                 "_target_": "adsorption.dedup.BasinDeduplicator",
                 "method": "bondlist",
                 "cutoff": 5.0,
                 "resolution": 0.05,
             },
-        ],
-        "storage": {"records": "accepted", "xyz": False},
-    }
-    s_res = run_config(
-        {
-            **cfg_base,
-            "parallel": {"engine": "serial", "n_jobs": 1},
-            "outputs": str(tmp_path / "ser"),
+        ),
+        (
+            "local_bliss",
+            {
+                "_target_": "adsorption.dedup.BasinDeduplicator",
+                "method": "local_bliss",
+                "tau_f": 0.25,
+            },
+        ),
+    ):
+        cfg_base: dict[str, Any] = {
+            "substrate": {
+                "_target_": "ase.build.fcc111",
+                "symbol": "Cu",
+                "size": [2, 2, 3],
+                "vacuum": 8.0,
+            },
+            "adsorbate": {"_target_": "ase.build.molecule", "name": "CO"},
+            "sites": "auto",
+            "protocol": {"n_oa": 4, "n_rot": 2, "n_d": 2, "hemisphere": True},
+            "filters": [
+                {"_target_": "adsorption.filters.GeometryFilter"},
+                dedup_cfg,
+            ],
+            "storage": {"records": "accepted", "xyz": False},
         }
-    )
-    p_res = run_config(
-        {
-            **cfg_base,
-            "parallel": {"engine": "joblib", "n_jobs": 2},
-            "outputs": str(tmp_path / "par"),
-        }
-    )
-    assert s_res.total == p_res.total
-    assert s_res.accepted == p_res.accepted
-    s_ids = [
-        json.loads(line)["index"]
-        for line in (tmp_path / "ser" / "records.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-        if line.strip()
-    ]
-    p_ids = [
-        json.loads(line)["index"]
-        for line in (tmp_path / "par" / "records.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-        if line.strip()
-    ]
-    assert p_ids == s_ids
+        ser_dir = tmp_path / label / "ser"
+        par_dir = tmp_path / label / "par"
+        s_res = run_config(
+            {
+                **cfg_base,
+                "parallel": {"engine": "serial", "n_jobs": 1},
+                "outputs": str(ser_dir),
+            }
+        )
+        p_res = run_config(
+            {
+                **cfg_base,
+                "parallel": {"engine": "joblib", "n_jobs": 2},
+                "outputs": str(par_dir),
+            }
+        )
+        assert s_res.total == p_res.total
+        assert s_res.accepted == p_res.accepted
+        s_rows = [
+            json.loads(line)
+            for line in (ser_dir / "records.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        p_rows = [
+            json.loads(line)
+            for line in (par_dir / "records.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        assert [row["index"] for row in p_rows] == [
+            row["index"] for row in s_rows
+        ]
+        for row in p_rows:
+            assert "basin_energy" not in row["meta"]
+            assert "basin_fingerprint" not in row["meta"]

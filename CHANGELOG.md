@@ -3,7 +3,9 @@
 All notable releases of `adsorption` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/adsorption/#history).
 
-## [0.4.1] - Unreleased
+## [0.4.1] - 2026-12-30
+
+- **PyPI**: <https://pypi.org/project/adsorption/0.4.1/>
 
 ### Fixed
 
@@ -28,17 +30,18 @@ All notable releases of `adsorption` are linked to their corresponding
 
 - **Ensemble, ladder, packaging & co-adsorption semantics**:
   - Aligned `LADDER_RUNGS` (`L1`–`L5`) in `adsorption.generate.ladder` to exact convex-hull equal-covering-radius pairs `(7, 71, 58.6°)` through `(100, 3200, 15.6°)`, while keeping `coverage_radius_to_grid` for arbitrary custom target angles.
-  - Exposed package-level `adsorption.__version__` lazily via `importlib.metadata.version("adsorption")` and added the root `LICENSE` (GNU GPL v3, matching `GPL-3.0-or-later`).
+  - Exposed package-level `adsorption.__version__` lazily via `importlib.metadata.version("adsorption")`, added the root `LICENSE` (GNU GPL v3, matching `GPL-3.0-or-later`), and declared `license-files = ["LICENSE"]` in `pyproject.toml`.
   - Updated `BoltzmannEnsembleResult` documentation to match `n_eff = exp(S_conf / k_B)` (effective microstate count including orbit multiplicities `g_i`) and `n_eff_basins = exp(-sum p ln p)`.
   - Added `pre_relax_dedup: bool = True` to `SequentialAdsorptionRunner` to optionally toggle stage `>= 2` pre-relaxation `BasinDeduplicator(method="local_bliss")`.
   - Documented ascending `+slack` beam truncation in `SequentialAdsorptionRunner` (preferring valid surface-contact placements over detached poses).
   - Subtracted rigid substrate drift in `_exact_orbit_multiplicity` and warned (returning `1`) instead of silently snapping non-dividing stabilizer counts.
   - Updated `AutoSites` `policy` to include `"version": 2` (reflecting summed orbit multiplicities and separated `2x2` hollows).
   - Documented that `label_structure` evaluates bond changes across the union of co-adsorbates (so inter-adsorbate coupling such as `*O + *O -> O2` is labeled `"dissociated"`).
-  - Bumped `adsorption` to `0.4.1`; aligned `AGENTS.md` and `_bliss.py` error messages to `arrayff>=0.4.1` and `graphatoms>=4.2.0`.
+  - Bumped `adsorption` to `0.4.1`; aligned `AGENTS.md` to `arrayff>=0.4.1` and `graphatoms>=4.2.0`, and tagged `_bliss.py` local-key option hints with exact `graphatoms>=4.2.0` / `>=4.2.1` requirements.
 - **Rotamer & runner config defaults**:
   - Unified `include_polar_xh=True` as the default across `rdutils.rotatable_bonds`, `rdutils.rdkit_graph`, `RotamerEnsemble`, and `runner/build.py`.
   - Aligned `runner/build.py` default `dihedrals="auto"` and exposed `filter_clashes`, `clash_scale`, `include_polar_xh`, and `preserve_chirality` in `runner/config.py`, `runner/build.py`, and `runner/run.yaml`.
+  - Note: enabling `include_polar_xh=True` and `dihedrals="auto"` by default (together with the exact covering-radius `LADDER_RUNGS` counts) changes deterministic candidate counts relative to `0.4.0` for polar protic adsorbates (`-OH`, `-NH2`, `-SH`) under `conformers: auto` / `rotamers` and ladder presets.
 - **Internal quality & parallel dedup**:
   - Added public `BasinDeduplicator.deferred()` (used by `runner/engines.py` for serial-parity tail deduplication) and validated `substrate_topology` values.
   - Removed unreachable `else` branch in `AdsorbateStrainFilter._evaluate`, guarded private `_components` access in `analysis/light.py`, and added explicit `n_clean_substrate` parameter to `build_site`.
@@ -181,6 +184,8 @@ All notable releases of `adsorption` are linked to their corresponding
 | [0.0.2] | 2025-09-07 |
 | [0.0.1] | 2025-07-30 |
 
+[0.4.1]: https://pypi.org/project/adsorption/0.4.1/
+[0.4.0]: https://pypi.org/project/adsorption/0.4.0/
 [0.3.3]: https://pypi.org/project/adsorption/0.3.3/
 [0.3.2]: https://pypi.org/project/adsorption/0.3.2/
 [0.3.1]: https://pypi.org/project/adsorption/0.3.1/

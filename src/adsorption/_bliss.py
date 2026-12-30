@@ -395,30 +395,32 @@ def _build_local_key_kwargs(
         "method": method,
         "parse_bonds": parse_bonds,
     }
-    optional_421: list[tuple[str, Any, Any]] = [
+    optional_42x: list[tuple[str, Any, Any, str]] = [
         (
             "distinguish_inter_adsorbate_hbond",
             bool(distinguish_inter_adsorbate_hbond),
             False,
+            "4.2.1",
         ),
-        ("detect_reconstruction", bool(detect_reconstruction), False),
-        ("substrate_bonds", substrate_bonds, "reference"),
-        ("substrate_topology", substrate_topology, "none"),
+        ("detect_reconstruction", bool(detect_reconstruction), False, "4.2.1"),
+        ("substrate_bonds", substrate_bonds, "reference", "4.2.1"),
+        ("substrate_topology", substrate_topology, "none", "4.2.0"),
     ]
     if reconstruction_disp_threshold is not None:
-        optional_421.append(
+        optional_42x.append(
             (
                 "reconstruction_disp_threshold",
                 float(reconstruction_disp_threshold),
                 0.5,
+                "4.2.1",
             )
         )
-    for name, value, default in optional_421:
+    for name, value, default, min_ver in optional_42x:
         if name in supported:
             kwargs[name] = value
         elif value != default:
             raise NotImplementedError(
-                f"Option {name}={value!r} requires graphatoms>=4.2.0."
+                f"Option {name}={value!r} requires graphatoms>={min_ver}."
             )
     return kwargs
 

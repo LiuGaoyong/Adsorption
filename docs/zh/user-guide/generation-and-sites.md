@@ -41,7 +41,7 @@ Process A 将确定性吸附候选构型构造为五个物理维度的笛卡尔�
 对于 `coverage_radius_to_grid` 中的自定义目标角度：
 
 - 在 $S^2$ 上，半径为 $\theta$ 的球冠面积为 $2\pi(1 - \cos\theta)$，由此确定 $N_{OA}(\theta)$；
-- 在 $SO(3)$ 上（半角坐标 $r = \theta/2$ 下 $\mathbb{R}P^3$ 总体积为 $\pi^2$），测地球体积 $\frac{4}{3}\pi(\theta/2)^3$ 确定 $N_{\mathrm{rot}}(\theta)$；
+- 在 $SO(3)$ 上（半角坐标 $r = \theta/2$ 下 $\mathbb{R}P^3$ 总体积为 $\pi^2$），单位 $S^3$ 精确测地球体积 $2\pi\left(r - \frac{1}{2}\sin(2r)\right)$（小角极限趋近 $\frac{4}{3}\pi r^3$）确定 $N_{\mathrm{rot}}(\theta)$；
 - 径向步长 `d_step` 随 $\theta_{\mathrm{cov}}$ 线性缩放（$20^\circ$ 对应 $0.25\,\text{\AA}$）。
 
 ```python

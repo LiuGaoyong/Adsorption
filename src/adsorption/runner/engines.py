@@ -45,8 +45,10 @@ from adsorption.base.pipeline import (
     evaluate_trial,
 )
 from adsorption.dedup import (
+    BASIN_ENERGY_META_KEY,
     BASIN_FINGERPRINT_META_KEY,
     BasinDeduplicator,
+    TrialDeduplicator,
 )
 from adsorption.runner.dedup_global import _GlobalDedup
 from adsorption.runner.storage import (
@@ -65,17 +67,30 @@ _LOG = logging.getLogger("adsorption.runner._run")
 def _parallel_worker_filters(
     filters: Sequence[FilterStage],
 ) -> tuple[FilterStage, ...]:
-    """Return worker-side filters deferring chain-tail BasinDeduplicator.
+    """Return worker-side filters deferring tolerance-based tail dedup.
 
-    When a :class:`BasinDeduplicator` sits at the tail of the filter chain
-    (no downstream relaxation or expensive stage follows it), worker-local
-    basin pruning can create order-dependent divergence across chunk
-    boundaries relative to serial execution. Deferring deduplication of the
-    tail stage to the single-writer driver guarantees exact serial parity.
+    When a :class:`BasinDeduplicator` at the tail of the filter chain uses a
+    continuous tolerance ball (``local_bliss`` with ``tau_f`` or ``e_tol > 0``
+    after a stage that can produce energies), worker-local greedy pruning can
+    diverge across chunk boundaries relative to serial execution. Deferring
+    such a tail stage to the single-writer driver guarantees exact serial
+    parity while keeping associative discrete-hash pruning on workers.
     """
     out = list(filters)
     if out and isinstance(out[-1], BasinDeduplicator):
-        out[-1] = out[-1].deferred()
+        from adsorption.filters.geometry import (  # noqa: PLC0415
+            GeometryFilter,
+        )
+
+        tail = out[-1]
+        has_fp_ball = tail.method == "local_bliss" and tail.tau_f is not None
+        has_energy_source = any(
+            not isinstance(stage, (GeometryFilter, TrialDeduplicator))
+            for stage in out[:-1]
+        )
+        has_energy_ball = tail.e_tol > 0.0 and has_energy_source
+        if has_fp_ball or has_energy_ball:
+            out[-1] = tail.deferred()
     return tuple(out)
 
 
@@ -307,6 +322,7 @@ def _consume_batch(
         meta = payload.get("meta")
         if isinstance(meta, dict):
             meta.pop(BASIN_FINGERPRINT_META_KEY, None)
+            meta.pop(BASIN_ENERGY_META_KEY, None)
         if records_stream is not None and storage.wants(first_failed):
             records_stream.write(
                 json.dumps(payload, ensure_ascii=False) + "\n"

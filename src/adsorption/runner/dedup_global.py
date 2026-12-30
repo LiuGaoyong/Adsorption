@@ -14,6 +14,7 @@ import numpy as np
 
 from adsorption.base import FilterStage
 from adsorption.dedup import (
+    BASIN_ENERGY_META_KEY,
     BASIN_FINGERPRINT_META_KEY,
     BasinDeduplicator,
     TrialDeduplicator,
@@ -124,7 +125,7 @@ class _GlobalDedup:
         if payload.get("first_failed") is not None:
             return False
         meta = payload.get("meta", {})
-        energy = meta.get("basin_energy", meta.get("relaxed_energy"))
+        energy = meta.get(BASIN_ENERGY_META_KEY, meta.get("relaxed_energy"))
         energy = None if energy is None else float(energy)
         raw_fp = meta.get(BASIN_FINGERPRINT_META_KEY)
         fingerprint = (

@@ -124,3 +124,32 @@ def test_mc_bridge_far_upper_tail_truncated_normal_parity() -> None:
         assert z_top + 2.75 <= z_com <= z_top + 4.0
         rev = prop.reverse_log_q(slab, mol)
         assert np.isfinite(log_q) and abs(log_q - rev) < 1e-11
+
+
+def test_mc_bridge_2d_zero_c_vector_with_z_bounds() -> None:
+    """2D slabs with zero c-vector and z_bounds match padded-slab log_q."""
+    slab = _cu111()
+    co = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]])
+    z_top = float(np.max(slab.positions[:, 2]))
+    z_bounds = (z_top + 1.0, z_top + 5.0)
+    prop = AdsorptionPoseProposal(
+        co,
+        n_clean_substrate=len(slab),
+        site_source=ExplicitSites([[len(slab) - 1]]),
+        sigma_pos=0.25,
+        z_bounds=z_bounds,
+        uniform_weight=0.05,
+    )
+    for pbc in ((True, True, False), (True, True, True)):
+        padded = slab.copy()
+        padded.pbc = pbc
+        flat = padded.copy()
+        cell = flat.cell.array.copy()
+        cell[2] = [0.0, 0.0, 0.0]
+        flat.set_cell(cell, scale_atoms=False)
+        mol, log_q = prop.propose(flat, np.random.default_rng(7))
+        rev_flat = prop.reverse_log_q(flat, mol)
+        rev_pad = prop.reverse_log_q(padded, mol)
+        assert np.isfinite(log_q)
+        assert abs(log_q - rev_flat) < 1e-11
+        assert abs(rev_flat - rev_pad) < 1e-11

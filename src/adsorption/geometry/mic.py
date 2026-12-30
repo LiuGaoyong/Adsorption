@@ -55,7 +55,10 @@ def _completed_cell(cell: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def is_periodic(cell: np.ndarray | None, pbc: np.ndarray | None = None) -> bool:
+def is_periodic(
+    cell: np.ndarray | None,
+    pbc: Sequence[bool] | np.ndarray | None = None,
+) -> bool:
     """Return whether a cell supports minimum-image distances.
 
     Checks full rank of the periodic sub-basis so 2D slabs and 1D wires with
@@ -93,7 +96,7 @@ def is_periodic(cell: np.ndarray | None, pbc: np.ndarray | None = None) -> bool:
 def displacements_mic(
     vectors: np.ndarray,
     cell: np.ndarray | None = None,
-    pbc: np.ndarray | None = None,
+    pbc: Sequence[bool] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Return the minimum-image displacement of Cartesian vectors.
 
@@ -125,7 +128,7 @@ def displacements_mic(
 
 def lattice_shifts(
     cell: np.ndarray,
-    pbc: np.ndarray | None,
+    pbc: Sequence[bool] | np.ndarray | None,
     reach: float,
     *,
     inverse: np.ndarray | None = None,
@@ -169,7 +172,7 @@ class PeriodicImageTree:
         self,
         positions: np.ndarray,
         cell: np.ndarray | None,
-        pbc: np.ndarray | None,
+        pbc: Sequence[bool] | np.ndarray | None,
         cutoff: float,
     ) -> None:
         """Build the image tree.

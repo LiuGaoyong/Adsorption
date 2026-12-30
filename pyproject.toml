@@ -25,6 +25,7 @@ classifiers = [
 ]
 requires-python = ">=3.12, <3.14"
 license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 dependencies = [
     "ase",
     "arrayff>=0.4.1",

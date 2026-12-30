@@ -21,7 +21,7 @@ Builds multi-adsorbate coverages step by step on a clean substrate:
 
 from __future__ import annotations
 
-import warnings
+import logging
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -63,6 +63,8 @@ __all__ = [
     "CoadsorptionStageResult",
     "SequentialAdsorptionRunner",
 ]
+
+_LOG = logging.getLogger(__name__)
 
 
 class _CoadsRelaxWorker:
@@ -355,45 +357,70 @@ class SequentialAdsorptionRunner:
                     rots = np.asarray(sym["rotations"], dtype=float)
                     trans = np.asarray(sym["translations"], dtype=float)
                     keep_ops: list[tuple[np.ndarray, np.ndarray]] = []
-                    if not bool(pbc[2]):
+                    col2 = inv_cell[:, 2]
+                    h2 = 1.0 / max(float(np.linalg.norm(col2)), 1e-12)
+                    f2_mod = np.sort(frac[:, 2] % 1.0)
+                    gaps = np.empty(len(f2_mod), dtype=float)
+                    if len(f2_mod) > 1:
+                        gaps[:-1] = np.diff(f2_mod)
+                    gaps[-1] = 1.0 - float(f2_mod[-1]) + float(f2_mod[0])
+                    best_i = int(np.argmax(gaps))
+                    gap_ang = float(gaps[best_i]) * h2
+                    is_slab_z = (not bool(pbc[2])) or (
+                        bool(pbc[0]) and bool(pbc[1]) and gap_ang > 4.0
+                    )
+                    if is_slab_z:
                         # Keep only operations preserving the active top face.
-                        z_vals = np.asarray(sub.positions[:, 2], dtype=float)
-                        z_top = float(np.max(z_vals))
-                        top_mask = z_vals >= z_top - 0.5
-                        top_frac = frac[top_mask]
+                        vac_mid = (
+                            float(f2_mod[best_i]) + 0.5 * float(gaps[best_i])
+                        ) % 1.0
+                        f2_cont = ((frac[:, 2] - vac_mid) % 1.0) + vac_mid - 1.0
+                        prelim_top = (
+                            float(np.max(f2_cont)) - f2_cont
+                        ) * h2 <= 0.5
+                        k_ref = int(
+                            np.round(
+                                np.mean(
+                                    frac[prelim_top, 2] - f2_cont[prelim_top]
+                                )
+                            )
+                        )
+                        f2_unwrapped = f2_cont + k_ref
+                        f2_top = float(np.max(f2_unwrapped))
+                        top_mask = (f2_top - f2_unwrapped) * h2 <= 0.5
+                        top_frac = frac[top_mask].copy()
+                        top_frac[:, 2] = f2_unwrapped[top_mask]
                         for rot, tr in zip(rots, trans, strict=True):
                             if float(rot[2, 2]) < 0.5:
                                 continue
                             mapped_f = top_frac @ rot.T + tr[None, :]
-                            mapped_z = (mapped_f @ w_cell)[:, 2]
-                            # Shift integer z wraps back to compare slab face.
-                            dz = mapped_z - z_top
-                            lz = w_cell[2, 2]
-                            dz_wrap = dz - np.round(dz / lz) * lz
-                            if float(np.max(np.abs(dz_wrap))) < 0.45:
-                                # Also check z does not map top onto bottom.
-                                mean_z_raw = float(np.mean(mapped_z))
-                                z_mid = 0.5 * (float(np.min(z_vals)) + z_top)
-                                if z_top - float(np.min(z_vals)) < 0.25 or (
-                                    abs(mean_z_raw - z_top) < 0.5
-                                    or mean_z_raw > z_mid
-                                ):
-                                    keep_ops.append((rot, tr))
+                            df2 = mapped_f[:, 2] - f2_top
+                            k_shift = float(np.round(np.mean(df2)))
+                            if float(np.max(np.abs(df2 - k_shift))) * h2 < 0.45:
+                                tr_adj = tr.copy()
+                                tr_adj[2] -= k_shift
+                                keep_ops.append((rot, tr_adj))
+                        match_pbc = np.array(
+                            [bool(pbc[0]), bool(pbc[1]), False], dtype=bool
+                        )
                     else:
                         keep_ops = list(zip(rots, trans, strict=True))
+                        match_pbc = pbc
                     if keep_ops:
-                        return "periodic", (w_cell, inv_cell, pbc, keep_ops)
+                        return (
+                            "periodic",
+                            (w_cell, inv_cell, match_pbc, keep_ops),
+                        )
             except (
                 ImportError,
                 RuntimeError,
                 ValueError,
                 TypeError,
             ) as err:
-                warnings.warn(
-                    f"Periodic symmetry detection failed ({err}); falling "
+                _LOG.warning(
+                    "Periodic symmetry detection failed (%s); falling "
                     "back to orbit multiplicity 1.",
-                    RuntimeWarning,
-                    stacklevel=2,
+                    err,
                 )
             return "identity", None
 
@@ -422,11 +449,10 @@ class SequentialAdsorptionRunner:
             ValueError,
             TypeError,
         ) as err:
-            warnings.warn(
-                f"Point-group symmetry detection failed ({err}); falling "
+            _LOG.warning(
+                "Point-group symmetry detection failed (%s); falling "
                 "back to orbit multiplicity 1.",
-                RuntimeWarning,
-                stacklevel=2,
+                err,
             )
         return "identity", None
 
@@ -514,11 +540,11 @@ class SequentialAdsorptionRunner:
         stab = max(1, stab)
         if n_ops % stab == 0:
             return int(n_ops // stab)
-        warnings.warn(
-            f"Stabilizer count {stab} does not divide symmetry order {n_ops}; "
+        _LOG.warning(
+            "Stabilizer count %d does not divide symmetry order %d; "
             "returning orbit multiplicity 1 instead of snapping.",
-            RuntimeWarning,
-            stacklevel=2,
+            stab,
+            n_ops,
         )
         return 1
 
@@ -715,7 +741,6 @@ class SequentialAdsorptionRunner:
             relaxed_labels: list[str] = []
             relaxed_conv: list[bool] = []
             relaxed_groups: list[tuple[tuple[int, ...], ...]] = []
-            relaxed_mults: list[int] = []
             relaxed_strains: list[float | None] = []
             stage_jobs: list[tuple[Atoms, tuple[tuple[int, ...], ...]]] = []
             stage_strains: list[float | None] = []
@@ -810,7 +835,6 @@ class SequentialAdsorptionRunner:
                 if self.drop_desorbed and lbl == "desorbed":
                     continue
                 energy = float(r_info["energy"])
-                exact_mult = self._exact_orbit_multiplicity(relaxed)
                 relaxed.info["n_substrate"] = self.n_clean_substrate
                 relaxed.info["n_clean_substrate"] = self.n_clean_substrate
                 relaxed.info["adsorbate_groups"] = encode_adsorbate_groups(
@@ -824,7 +848,6 @@ class SequentialAdsorptionRunner:
                 relaxed_labels.append(lbl)
                 relaxed_conv.append(bool(r_info["converged"]))
                 relaxed_groups.append(groups)
-                relaxed_mults.append(exact_mult)
                 relaxed_strains.append(strain_v)
 
             if not relaxed_frames:
@@ -855,6 +878,20 @@ class SequentialAdsorptionRunner:
                 tau_e=self.tau_e,
                 linkage="medoid",
             )
+            # Evaluate orbit multiplicity once per basin representative.
+            e_arr = np.asarray(relaxed_energies, dtype=float)
+            e_min = float(e_arr.min())
+            n_basins = int(basin_ids.max()) + 1
+            n_motifs = int(motif_ids.max()) + 1
+            relaxed_mults = [1] * len(relaxed_frames)
+            best_per_basin: list[int] = []
+            for bid in range(n_basins):
+                members = np.flatnonzero(basin_ids == bid)
+                best = int(members[int(np.argmin(e_arr[members]))])
+                best_per_basin.append(best)
+                relaxed_mults[best] = self._exact_orbit_multiplicity(
+                    relaxed_frames[best]
+                )
             ens = boltzmann_ensemble(
                 relaxed_energies,
                 temperature=self.temperature,
@@ -863,14 +900,8 @@ class SequentialAdsorptionRunner:
             )
 
             # Pick lowest-energy representative per unique basin.
-            e_arr = np.asarray(relaxed_energies, dtype=float)
-            e_min = float(e_arr.min())
-            n_basins = int(basin_ids.max()) + 1
-            n_motifs = int(motif_ids.max()) + 1
             basin_reps: list[CoadsorptionCandidate] = []
-            for bid in range(n_basins):
-                members = np.flatnonzero(basin_ids == bid)
-                best = int(members[int(np.argmin(e_arr[members]))])
+            for bid, best in enumerate(best_per_basin):
                 e_val = float(e_arr[best])
                 if e_val - e_min > self.energy_window and len(basin_reps) >= 1:
                     continue

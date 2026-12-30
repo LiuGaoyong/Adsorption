@@ -60,8 +60,9 @@ For custom target angles in `coverage_radius_to_grid`:
 - On $S^2$, spherical caps of angular radius $\theta$ cover area
   $2\pi(1 - \cos\theta)$, determining $N_{OA}(\theta)$.
 - On $SO(3)$ (volume $\pi^2$ in $\mathbb{R}P^3$ half-angle coordinates
-  $r = \theta/2$), geodesic balls of volume $\frac{4}{3}\pi(\theta/2)^3$
-  determine $N_{\mathrm{rot}}(\theta)$.
+  $r = \theta/2$), exact unit-$S^3$ geodesic balls of volume
+  $2\pi\left(r - \frac{1}{2}\sin(2r)\right)$ (approaching
+  $\frac{4}{3}\pi r^3$ at small angles) determine $N_{\mathrm{rot}}(\theta)$.
 - Radial step size `d_step` scales proportionally with $\theta_{\mathrm{cov}}$
   ($0.25\,\text{\AA}$ at $20^\circ$).
 

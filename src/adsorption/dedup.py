@@ -41,12 +41,16 @@ from adsorption._bliss import (
 from adsorption.base import Trial, Verdict, canonical_key
 
 __all__ = [
+    "BASIN_ENERGY_META_KEY",
     "BASIN_FINGERPRINT_META_KEY",
     "BasinDeduplicator",
     "TrialDeduplicator",
     "bliss_key",
     "local_bliss_key",
 ]
+
+BASIN_ENERGY_META_KEY = "basin_energy"
+"""Transient metadata key carrying the energy used by BasinDeduplicator."""
 
 BASIN_FINGERPRINT_META_KEY = "basin_fingerprint"
 """Transient metadata key carrying a local-BLISS continuous fingerprint."""
@@ -294,18 +298,6 @@ class TrialDeduplicator:
         self.key = key
         self._seen: set[str] = set()
         self.n_duplicates = 0
-
-    def deferred(self) -> BasinDeduplicator:
-        """Return a shallow copy that computes keys without local pruning.
-
-        Used by parallel workers so a tail deduplicator runs authoritatively
-        in the single-writer driver process, guaranteeing serial parity.
-        """
-        import copy  # noqa: PLC0415
-
-        clone = copy.copy(self)
-        clone._defer_dedup = True
-        return clone
 
     @property
     def n_seen(self) -> int:
@@ -760,7 +752,7 @@ class BasinDeduplicator:
                     trial.meta[BASIN_FINGERPRINT_META_KEY] = fp.tolist()
             if energy is not None:
                 trial.meta["relaxed_energy"] = float(energy)
-                trial.meta["basin_energy"] = float(energy)
+                trial.meta[BASIN_ENERGY_META_KEY] = float(energy)
         return Verdict(True, energy, "unique", None)
 
     def accepts(self, trial: Trial) -> bool:

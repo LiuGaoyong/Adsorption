@@ -55,6 +55,28 @@ def test_exact_orbit_multiplicity_and_rigid_drift_invariance() -> None:
     drifted.positions += np.array([0.4, -0.3, 0.25])
     assert runner._exact_orbit_multiplicity(drifted) == 4
 
+    slab_ttt = slab.copy()
+    slab_ttt.pbc = (True, True, True)
+    co_ttt = co_top.copy()
+    co_ttt.pbc = (True, True, True)
+    assert (
+        SequentialAdsorptionRunner(
+            slab_ttt, calculator=EMT()
+        )._exact_orbit_multiplicity(co_ttt)
+        == 4
+    )
+
+    slab_cross = slab.copy()
+    slab_cross.positions[:, 2] -= z_top - 0.3
+    co_cross = co_top.copy()
+    co_cross.positions[:, 2] -= z_top - 0.3
+    assert (
+        SequentialAdsorptionRunner(
+            slab_cross, calculator=EMT()
+        )._exact_orbit_multiplicity(co_cross)
+        == 4
+    )
+
     k_default = local_bliss_key(
         co_top, n_substrate=len(slab), reference_substrate=slab
     )

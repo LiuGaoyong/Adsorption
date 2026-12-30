@@ -459,8 +459,9 @@ relaxations are left to `relax.sbatch` in each case folder.
 
 | [`adsorption`](https://pypi.org/project/adsorption/#history) | Python | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
 | --- | --- | --- | --- | --- |
-| `>0.3.3` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>4.1.0` (`HEAD`) | `>=0.4.0` | Delegates parallel/MIC/optimization directly to `arrayff>=0.4.0` alongside standalone `graphatoms`; consolidates site finders & pose generation |
-| `0.3.3` (Latest PyPI) | `3.12 - 3.13` | `4.1.0` | `0.2.0 - 0.3.0` | Rigid-substrate BLISS & local BLISS deduplication (`graphatoms>=4.1.0`) |
+| `0.4.1` (Latest PyPI) | `3.12 - 3.13` | `>=4.2.0` | `>=0.4.1` | Ragged `adsorbate_groups` extxyz safety, MPI session & resume fixes, unified `O(m^2)` `unwrap_mst`, public site API, `include_polar_xh=True` default, `pre_relax_dedup`, cached small-cell screening |
+| `0.4.0` | `3.12 - 3.13` | `>=4.2.0` | `>=0.4.1` | Sampling ladder `L1`–`L5`, `RotamerEnsemble`, zero-`Atoms` screening, `SequentialAdsorptionRunner`, Boltzmann ensemble & GCMC bridge |
+| `0.3.3` | `3.12 - 3.13` | `4.1.0` | `0.2.0 - 0.3.0` | Rigid-substrate BLISS & local BLISS deduplication (`graphatoms>=4.1.0`) |
 | `0.3.2` | `3.12 - 3.13` | `4.0.0` | `0.2.0 - 0.3.0` | Adapted to `graphatoms 4.0` and `arrayff>=0.2` |
 | `0.3.1` | `3.12 - 3.13` | `3.1.0 - 3.1.1` | `0.0.2 - 0.1.0` | Adds `d_mode="adaptive"`; incompatible with `graphatoms>=4.0` |
 | `0.2.0 - 0.3.0` | `3.12 - 3.13` | `3.0.0 - 3.1.1` | `0.0.2 - 0.1.0` | First `adsorption` series using `arrayff` |

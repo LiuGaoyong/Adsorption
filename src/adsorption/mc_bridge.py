@@ -20,6 +20,7 @@ from scipy.special import ndtr, ndtri
 
 from adsorption.geometry.contact import contact_distance
 from adsorption.geometry.mic import (
+    _completed_cell,
     displacements_mic,
     is_periodic,
     unwrap_mst,
@@ -39,9 +40,10 @@ def _periodic_shifts(
     sigma: float,
 ) -> np.ndarray:
     """Return lattice shift vectors covering >= 6 sigma on periodic axes."""
-    if not np.any(axes):
+    if not np.any(axes) or not is_periodic(cell, axes):
         return np.zeros((1, 3), dtype=float)
-    inv_t = np.linalg.inv(cell).T
+    work_cell = _completed_cell(cell, axes)
+    inv_t = np.linalg.inv(work_cell).T
     ranges: list[range] = []
     for ax in range(3):
         if bool(axes[ax]):
@@ -54,7 +56,7 @@ def _periodic_shifts(
         [[i, j, k] for i in ranges[0] for j in ranges[1] for k in ranges[2]],
         dtype=float,
     )
-    return grid @ cell
+    return grid @ work_cell
 
 
 class AdsorptionPoseProposal:
@@ -263,6 +265,8 @@ class AdsorptionPoseProposal:
 
         sub = atoms[:n_clean].copy()
         sub.calc = None
+        if self.z_bounds is not None and not is_periodic(cell, pbc):
+            sub.pbc = (bool(pbc[0]), bool(pbc[1]), False)
         src = self.site_source
         if src is None:
             src = GraphAtomsSites(
@@ -292,12 +296,15 @@ class AdsorptionPoseProposal:
             if centers
             else np.empty((0, 3), dtype=float)
         )
-        if len(arr) > 0 and is_periodic(cell, pbc):
-            inv_cell = np.linalg.inv(cell)
+        if len(arr) > 0:
             wrap_axes = pbc.copy()
             if self.z_bounds is not None:
                 wrap_axes[2] = False
-            arr = wrap_positions_periodic(arr, cell, inv_cell, wrap_axes)
+            if is_periodic(cell, wrap_axes):
+                work_cell = _completed_cell(cell, wrap_axes)
+                arr = wrap_positions_periodic(
+                    arr, work_cell, np.linalg.inv(work_cell), wrap_axes
+                )
         if len(self._site_cache) >= _SITE_CACHE_LIMIT:
             self._site_cache.clear()
         self._site_cache[key] = arr
@@ -339,8 +346,13 @@ class AdsorptionPoseProposal:
             diff = cand[:, None, :] - pre_pos[None, :, :]
             cell = np.asarray(atoms.cell.array, dtype=float)
             pbc = np.asarray(atoms.pbc, dtype=bool)
-            if is_periodic(cell, pbc):
-                diff = displacements_mic(diff, cell, pbc)
+            eff_pbc = (
+                np.array([bool(pbc[0]), bool(pbc[1]), False], dtype=bool)
+                if self.z_bounds is not None and not is_periodic(cell, pbc)
+                else pbc
+            )
+            if is_periodic(cell, eff_pbc):
+                diff = displacements_mic(diff, cell, eff_pbc)
             dists = np.linalg.norm(diff, axis=-1)
             vacant = ~np.any(dists < r_block[None, :], axis=1)
             keep_idx = np.flatnonzero(keep)
@@ -395,11 +407,15 @@ class AdsorptionPoseProposal:
                 terms.append(math.log(w_uni) - math.log(box_vol))
             if k_sites > 0 and w_uni < 1.0:
                 assert z_norms is not None
-                inv_c = np.linalg.inv(cell)
-                com_w = wrap_positions_periodic(
-                    com[None, :], cell, inv_c, xy_axes
-                )[0]
-                shifts = self._shifts(cell, xy_axes)
+                if is_periodic(cell, xy_axes):
+                    work_c = _completed_cell(cell, xy_axes)
+                    com_w = wrap_positions_periodic(
+                        com[None, :], work_c, np.linalg.inv(work_c), xy_axes
+                    )[0]
+                else:
+                    work_c = cell
+                    com_w = com
+                shifts = self._shifts(work_c, xy_axes)
                 d_xy = (
                     com_w[None, None, :2]
                     - centers[:, None, :2]
@@ -519,9 +535,10 @@ class AdsorptionPoseProposal:
                     raw_z = c_k[2] + self.sigma_pos * float(ndtri(p_draw))
                 z_val = float(np.clip(raw_z, z_lo, z_hi))
                 com = np.array([xy[0], xy[1], z_val], dtype=float)
-                if np.any(xy_axes):
+                if is_periodic(cell, xy_axes):
+                    work_c = _completed_cell(cell, xy_axes)
                     com = wrap_positions_periodic(
-                        com[None, :], cell, np.linalg.inv(cell), xy_axes
+                        com[None, :], work_c, np.linalg.inv(work_c), xy_axes
                     )[0]
         else:
             if draw_uni:
@@ -551,15 +568,21 @@ class AdsorptionPoseProposal:
         """Return exact reverse proposal log-density ``log q(removed_mol)``."""
         cell, pbc, box_vol = self._validate_cell(atoms_without_mol)
         centers, z_norms = self._active_centers(atoms_without_mol)
+        eff_pbc = (
+            np.array([bool(pbc[0]), bool(pbc[1]), False], dtype=bool)
+            if self.z_bounds is not None and not is_periodic(cell, pbc)
+            else pbc
+        )
         unwrapped = unwrap_mst(
-            np.asarray(removed_mol.positions, dtype=float), cell, pbc
+            np.asarray(removed_mol.positions, dtype=float), cell, eff_pbc
         )
         mol_com = np.einsum("ij,i->j", unwrapped, self._mass_weights)
         if self.z_bounds is not None:
             xy_axes = np.array([bool(pbc[0]), bool(pbc[1]), False], dtype=bool)
-            if np.any(xy_axes):
+            if is_periodic(cell, xy_axes):
+                work_c = _completed_cell(cell, xy_axes)
                 mol_com = wrap_positions_periodic(
-                    mol_com[None, :], cell, np.linalg.inv(cell), xy_axes
+                    mol_com[None, :], work_c, np.linalg.inv(work_c), xy_axes
                 )[0]
         elif np.any(pbc):
             mol_com = wrap_positions_periodic(

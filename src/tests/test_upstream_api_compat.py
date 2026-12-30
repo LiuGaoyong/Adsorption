@@ -150,7 +150,7 @@ def test_local_key_compat_omits_default_extended_kwargs() -> None:
     )
     assert out_many == ["legacy_key_ok"]
 
-    with pytest.raises(NotImplementedError, match="graphatoms>=4.2.0"):
+    with pytest.raises(NotImplementedError, match="graphatoms>=4.2.1"):
         call_local_adsorption_key(
             atoms,
             is_adsorbate=n_sub,
@@ -159,13 +159,22 @@ def test_local_key_compat_omits_default_extended_kwargs() -> None:
             _fn=legacy_key,
         )
 
-    with pytest.raises(NotImplementedError, match="graphatoms>=4.2.0"):
+    with pytest.raises(NotImplementedError, match="graphatoms>=4.2.1"):
         call_local_adsorption_keys(
             [atoms],
             is_adsorbate=n_sub,
             substrate_bonds="actual",
             parse_bonds={"method": "raw"},
             _fn=legacy_keys,
+        )
+
+    with pytest.raises(NotImplementedError, match="graphatoms>=4.2.0"):
+        call_local_adsorption_key(
+            atoms,
+            is_adsorbate=n_sub,
+            substrate_topology="binding",
+            parse_bonds={"method": "raw"},
+            _fn=legacy_key,
         )
 
 
