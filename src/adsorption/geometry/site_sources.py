@@ -23,13 +23,18 @@ import hashlib
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 from ase import Atoms
 
-from adsorption.geometry.mic import displacements_mic, is_periodic
+from adsorption.geometry.mic import (
+    displacements_mic,
+    is_periodic,
+    lattice_shifts,
+)
+from adsorption.geometry.shell import compact_core_centers
 from adsorption.geometry.site import SiteGeometry, build_site
 
 if TYPE_CHECKING:
@@ -351,6 +356,38 @@ class SiteSelection:
             unique = unique[: int(self.max_sites)]
         return tuple(unique)
 
+    def apply_entries(
+        self,
+        entries: Sequence[Any],
+        core_fn: Any,
+    ) -> list[Any]:
+        """Select a deterministic subset of arbitrary site entries.
+
+        Args:
+            entries: Candidate site objects/tuples.
+            core_fn: Callable returning the core index tuple of an entry.
+
+        Returns:
+            list[Any]: Selected entries ordered by ``(len(core), core)``.
+        """
+        ordered = sorted(
+            entries,
+            key=lambda entry: (len(core_fn(entry)), core_fn(entry)),
+        )
+        if self.per_core is not None:
+            counts: dict[int, int] = {}
+            selected: list[Any] = []
+            for entry in ordered:
+                size = len(core_fn(entry))
+                cap = int(self.per_core.get(size, 0))
+                if counts.get(size, 0) < cap:
+                    selected.append(entry)
+                    counts[size] = counts.get(size, 0) + 1
+            ordered = selected
+        if self.max_sites is not None:
+            ordered = ordered[: int(self.max_sites)]
+        return ordered
+
     def signature(self) -> Mapping[str, Any]:
         """Return a JSON-serialisable description of the selection."""
         return {
@@ -436,16 +473,54 @@ def _unique_cores(
     return cores, multiplicities
 
 
+def _is_valid_cycle_core(
+    system: System,
+    indices: tuple[int, ...],
+) -> bool:
+    """Return False for cross-cell collinear/winding pseudo-cycles."""
+    pos = np.asarray(system.positions[list(indices)], dtype=float)
+    cell = np.asarray(system.ase_cell.array, dtype=float)
+    pbc = np.asarray(system.ase_pbc, dtype=bool)
+    ctr = compact_core_centers(pos, cell, pbc)[0]
+    rel = (
+        displacements_mic(pos - ctr, cell, pbc)
+        if is_periodic(cell, pbc)
+        else pos - ctr
+    )
+    rel = rel - rel.mean(axis=0)
+    sv = np.linalg.svd(rel, compute_uv=False)
+    return bool(len(sv) >= 2 and sv[0] > 1e-6 and sv[1] / sv[0] >= 0.15)
+
+
 def _all_cores(
     system: System,
     max_ncore: int,
     *,
     exclude_adsorbate_atoms: bool = False,
 ) -> list[tuple[int, ...]]:
-    """Return every outer site core without the GraphAtoms hash reduction."""
+    """Return every outer site core via the public ``get_site_core`` API."""
     outer = np.asarray(system.is_outer, dtype=bool).copy()
     if exclude_adsorbate_atoms and system.is_adsorbate is not None:
         outer &= ~np.asarray(system.is_adsorbate, dtype=bool)
+    try:
+        _, _, orbits = system.get_site_core(
+            int(max_ncore),
+            exclude_adsorbate_atoms=bool(exclude_adsorbate_atoms),
+            active=outer,
+            reduce_method="wl",
+            return_orbits=True,
+        )
+        return sorted(
+            {
+                tuple(sorted(int(i) for i in core))
+                for orbit in orbits
+                for core in orbit
+                if len(core) < 3 or _is_valid_cycle_core(system, core)
+            },
+            key=lambda core: (len(core), core),
+        )
+    except AttributeError:
+        pass
     cores: set[tuple[int, ...]] = {
         (int(index),) for index in np.flatnonzero(outer)
     }
@@ -474,7 +549,7 @@ def _all_cores(
         )
         for mask in np.atleast_2d(np.asarray(cycles, dtype=bool)):
             indices = tuple(int(index) for index in np.flatnonzero(mask))
-            if len(indices) >= 3:
+            if len(indices) >= 3 and _is_valid_cycle_core(system, indices):
                 cores.add(tuple(sorted(indices)))
     return sorted(cores, key=lambda core: (len(core), core))
 
@@ -867,29 +942,64 @@ class GraphAtomsSites(SiteSource):
 def _environment_key(site: SiteGeometry, substrate: Atoms) -> str:
     """Return a key of the local environment of one site.
 
-    The key is the value-sorted bond-list hash of the core atoms together
-    with their first-neighbour shell, taken in minimum-image representation
-    about the site centre. Core atoms are tagged by an offset on their atomic
-    number so that a core and a shell atom of the same element are not
-    confused: two sites share the key when they are the same local
-    arrangement (a translation-equivalent top site, or two fcc hollows of a
-    terrace), while an fcc and an hcp hollow differ through the shell atom
-    below the centre.
+    The key is the value-sorted bond-list hash of the compact core atoms
+    together with all periodic images of their first-neighbour shell within a
+    local sphere around the site centre. Replicating periodic images around
+    the centre avoids Wigner-Seitz ±0.5 tie-breaking splits on small
+    supercells (such as ``2x2`` slabs). Core atoms are tagged by an offset on
+    their atomic number so a core and a shell atom of the same element are
+    not confused.
     """
     from adsorption.base import canonical_key  # noqa: PLC0415
 
+    center = np.asarray(site.center, dtype=float)
     core = np.asarray(site.core_indices, dtype=int)
-    shell = np.asarray(site.neighbor_indices, dtype=int)
-    indices = np.concatenate((core, shell))
-    offsets = displacements_mic(
-        np.asarray(substrate.positions[indices], dtype=float)
-        - np.asarray(site.center, dtype=float),
-        site.cell,
-        site.pbc,
-    )
-    numbers = np.asarray(substrate.numbers[indices], dtype=int).copy()
-    numbers[: len(core)] += 200
-    local = Atoms(numbers=numbers, positions=offsets)
+    core_pos = np.asarray(substrate.positions[core], dtype=float)
+    core_nums = np.asarray(substrate.numbers[core], dtype=int) + 200
+
+    if is_periodic(site.cell, site.pbc):
+        assert site.cell is not None
+        core_rel = displacements_mic(core_pos - center, site.cell, site.pbc)
+        # Replicate all substrate atoms within a local sphere around center
+        # so ±L/2 boundary neighbors appear symmetrically on both sides.
+        # Choose the cutoff at the midpoint of the largest gap > 0.05 A in
+        # [env_radius, env_radius + 0.6] to avoid float-noise shell splits.
+        all_pos = np.asarray(substrate.positions, dtype=float)
+        all_nums = np.asarray(substrate.numbers, dtype=int)
+        base_rel = displacements_mic(all_pos - center, site.cell, site.pbc)
+        env_radius = max(
+            float(np.linalg.norm(core_rel, axis=1).max()) + 3.2,
+            4.0,
+        )
+        hi_radius = env_radius + 0.6
+        shifts = lattice_shifts(site.cell, site.pbc, hi_radius + 0.5)
+        img_rel = (base_rel[None, :, :] + shifts[:, None, :]).reshape(-1, 3)
+        img_nums = np.tile(all_nums, len(shifts))
+        img_d = np.linalg.norm(img_rel, axis=1)
+        band = np.sort(img_d[(img_d >= env_radius) & (img_d <= hi_radius)])
+        cutoff = env_radius
+        if band.size >= 2:
+            gaps = np.diff(band)
+            best_gap = int(np.argmax(gaps))
+            if float(gaps[best_gap]) > 0.05:
+                cutoff = 0.5 * float(band[best_gap] + band[best_gap + 1])
+        in_sphere = img_d <= cutoff
+        img_rel = img_rel[in_sphere]
+        img_nums = img_nums[in_sphere]
+        # Exclude exact positions of the compact core atoms from the shell set.
+        d_to_core = np.linalg.norm(
+            img_rel[:, None, :] - core_rel[None, :, :], axis=-1
+        )
+        not_core = d_to_core.min(axis=1) > 1e-4
+        pts = np.vstack((core_rel, img_rel[not_core]))
+        nums = np.concatenate((core_nums, img_nums[not_core]))
+    else:
+        shell = np.asarray(site.neighbor_indices, dtype=int)
+        shell_pos = np.asarray(substrate.positions[shell], dtype=float)
+        shell_nums = np.asarray(substrate.numbers[shell], dtype=int)
+        pts = np.vstack((core_pos - center, shell_pos - center))
+        nums = np.concatenate((core_nums, shell_nums))
+    local = Atoms(numbers=nums, positions=pts)
     return canonical_key(local, cutoff=6.0, resolution=0.05)
 
 
@@ -953,20 +1063,53 @@ class AutoSites(SiteSource):
         ).resolve(substrate)
         heights = np.asarray(substrate.positions[:, 2], dtype=float)
         top = heights >= heights.max() - float(self.tolerance)
-        seen: set[str] = set()
+        key_to_idx: dict[str, int] = {}
         specs: list[SiteSpec] = []
+        counts: list[int] = []
         for spec in every.specs:
-            if not np.all(top[np.asarray(spec.geometry.core_indices)]):
+            core_idx = np.asarray(spec.geometry.core_indices, dtype=int)
+            if not np.all(top[core_idx]):
                 continue
-            key = _environment_key(spec.geometry, substrate)
-            if key in seen:
-                continue
-            seen.add(key)
-            specs.append(spec)
+            cand_specs: list[SiteSpec] = [spec]
+            if len(core_idx) >= 2:
+                alt_centers = compact_core_centers(
+                    np.asarray(substrate.positions[core_idx], dtype=float),
+                    cell,
+                    pbc,
+                )
+                if len(alt_centers) > 1:
+                    cand_specs = [
+                        SiteSpec(
+                            build_site(
+                                substrate,
+                                core_idx,
+                                scale=self.scale,
+                                skin=self.skin,
+                                center_hint=ctr,
+                            ),
+                            sampling=self.sampling,
+                            multiplicity=spec.multiplicity,
+                        )
+                        for ctr in alt_centers
+                    ]
+            for cand in cand_specs:
+                key = _environment_key(cand.geometry, substrate)
+                existing = key_to_idx.get(key)
+                if existing is not None:
+                    counts[existing] += int(cand.multiplicity)
+                    continue
+                key_to_idx[key] = len(specs)
+                specs.append(cand)
+                counts.append(int(cand.multiplicity))
         if len(specs) == 0:
             raise ValueError("AutoSites found no top-layer site.")
+        specs = [
+            replace(spec, multiplicity=count)
+            for spec, count in zip(specs, counts, strict=True)
+        ]
         policy = {
             "kind": "auto",
+            "version": 2,
             "periodic": True,
             "n": len(specs),
             "max_ncore": int(self.max_ncore),

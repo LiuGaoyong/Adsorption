@@ -41,9 +41,21 @@ directions relative to the local surface normal are retained.
 ## Equal-Angle Covering Ladder (`L1`–`L5`)
 
 Instead of tuning `n_oa`, `n_rot`, and `d_step` independently, `adsorption 0.4`
-provides a single physically interpretable angular covering radius
-$\theta_{\mathrm{cov}}$ (in degrees) via `coverage_radius_to_grid` and five
-standardized rungs (`LADDER_RUNGS` / `Sampling.from_ladder`):
+provides five standardized rungs (`LADDER_RUNGS` / `Sampling.from_ladder`)
+matched by exact convex-hull angular covering radius $\theta_{\mathrm{cov}}$
+(within $0.2^\circ$ between $S^2$ spherical Fibonacci directions and
+$\mathrm{SO}(3)$ Super-Fibonacci rotations), plus analytical inversion via
+`coverage_radius_to_grid` for arbitrary custom angles:
+
+| Rung | `n_oa` | `n_rot` | $\theta_{\mathrm{cov}}$ (deg) | `d_step` (Å) |
+| --- | ---: | ---: | ---: | ---: |
+| `L1` | 7 | 71 | 58.6 | 0.50 |
+| `L2` | 12 | 141 | 45.1 | 0.35 |
+| `L3` | 25 | 438 | 31.3 | 0.25 |
+| `L4` | 50 | 1116 | 22.2 | 0.20 |
+| `L5` | 100 | 3200 | 15.6 | 0.15 |
+
+For custom target angles in `coverage_radius_to_grid`:
 
 - On $S^2$, spherical caps of angular radius $\theta$ cover area
   $2\pi(1 - \cos\theta)$, determining $N_{OA}(\theta)$.

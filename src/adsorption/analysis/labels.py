@@ -28,6 +28,7 @@ import numpy as np
 from ase import Atoms
 from ase.data import covalent_radii
 
+from adsorption._json import coerce_adsorbate_groups
 from adsorption.geometry.mic import displacements_mic, is_periodic
 
 __all__ = ["LabelThresholds", "adsorbate_bonds", "label_structure"]
@@ -135,7 +136,11 @@ def label_structure(
         n_clean_substrate: Optional clean-substrate atom count for
             co-adsorption structures (defaults to ``n_substrate``).
         adsorbate_groups: Optional explicit atom-index groups for multiple
-            co-adsorbed molecules.
+            co-adsorbed molecules (sequence, ndarray, or JSON string).
+            When provided, bond formation and cleavage are evaluated across
+            the union of all adsorbate atoms, so inter-adsorbate coupling
+            (e.g. ``*O + *O -> O2``) is classified as ``"dissociated"``
+            (bond-topology changed).
 
     Returns:
         Mapping[str, Any]: ``label`` and the measured quantities
@@ -166,47 +171,55 @@ def label_structure(
     cell, pbc = _cell(relaxed)
     radii = covalent_radii[relaxed.numbers]
 
-    if adsorbate_groups is not None and len(adsorbate_groups) > 0:
-        broken = 0
-        formed = 0
+    parsed_groups = coerce_adsorbate_groups(adsorbate_groups)
+    if parsed_groups is not None and len(parsed_groups) > 0:
         cell_i, pbc_i = _cell(initial)
+        group_arrays = [
+            np.asarray(grp, dtype=int).ravel()
+            for grp in parsed_groups
+            if len(grp) > 0
+        ]
+        all_ads = (
+            np.unique(np.concatenate(group_arrays))
+            if group_arrays
+            else np.empty(0, dtype=int)
+        )
+        if all_ads.size >= 2:
+            # Evaluate bond-graph diff across the union of all adsorbate atoms
+            # so inter-adsorbate coupling (e.g. *O+*O -> *O2) is detected.
+            d_before = _pairwise_distances_mic(
+                np.asarray(initial.positions[all_ads], dtype=float),
+                np.asarray(initial.positions[all_ads], dtype=float),
+                cell_i,
+                pbc_i,
+            )
+            d_after = _pairwise_distances_mic(
+                np.asarray(relaxed.positions[all_ads], dtype=float),
+                np.asarray(relaxed.positions[all_ads], dtype=float),
+                cell,
+                pbc,
+            )
+            a_rad = radii[all_ads]
+            lim = float(limits.bond_scale) * (a_rad[:, None] + a_rad[None, :])
+            b_before = set(zip(*np.nonzero(np.triu(d_before <= lim, k=1))))
+            b_after = set(zip(*np.nonzero(np.triu(d_after <= lim, k=1))))
+            broken = len(b_before - b_after)
+            formed = len(b_after - b_before)
+        else:
+            broken = 0
+            formed = 0
         group_contacts: list[float] = []
         sub_pos = np.asarray(relaxed.positions[:clean_n], dtype=float)
         sub_rad = radii[:clean_n]
-        for grp in adsorbate_groups:
-            g_idx = np.asarray(grp, dtype=int)
-            if g_idx.size >= 2:
-                d_before = _pairwise_distances_mic(
-                    np.asarray(initial.positions[g_idx], dtype=float),
-                    np.asarray(initial.positions[g_idx], dtype=float),
-                    cell_i,
-                    pbc_i,
-                )
-                d_after = _pairwise_distances_mic(
-                    np.asarray(relaxed.positions[g_idx], dtype=float),
-                    np.asarray(relaxed.positions[g_idx], dtype=float),
-                    cell,
-                    pbc,
-                )
-                g_rad = radii[g_idx]
-                lim = float(limits.bond_scale) * (
-                    g_rad[:, None] + g_rad[None, :]
-                )
-                b_before = set(
-                    zip(*np.nonzero(np.triu(d_before <= lim, k=1)))
-                )
-                b_after = set(zip(*np.nonzero(np.triu(d_after <= lim, k=1))))
-                broken += len(b_before - b_after)
-                formed += len(b_after - b_before)
-            if g_idx.size > 0:
-                d_cs = _pairwise_distances_mic(
-                    np.asarray(relaxed.positions[g_idx], dtype=float),
-                    sub_pos,
-                    cell,
-                    pbc,
-                )
-                reach = radii[g_idx, None] + sub_rad[None, :]
-                group_contacts.append(float((d_cs / reach).min()))
+        for g_idx in group_arrays:
+            d_cs = _pairwise_distances_mic(
+                np.asarray(relaxed.positions[g_idx], dtype=float),
+                sub_pos,
+                cell,
+                pbc,
+            )
+            reach = radii[g_idx, None] + sub_rad[None, :]
+            group_contacts.append(float((d_cs / reach).min()))
         contact = max(group_contacts) if group_contacts else float("inf")
     else:
         before = adsorbate_bonds(

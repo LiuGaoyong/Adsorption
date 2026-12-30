@@ -590,7 +590,12 @@ class OptimizedEnergyFilter(EnergyFilter):
             body = np.arange(n_substrate, len(atoms))
             atoms.constraints = [
                 *atoms.constraints,
-                FixRigidBody(body, atoms.positions[n_substrate:]),
+                FixRigidBody(
+                    body,
+                    atoms.positions[n_substrate:],
+                    cell=atoms.cell.array,
+                    pbc=atoms.pbc,
+                ),
             ]
         return call_optimization(
             atoms=atoms,

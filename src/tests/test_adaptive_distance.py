@@ -244,3 +244,135 @@ def test_sampling_validation() -> None:
     assert signature["d_mode"] == "adaptive"
     assert signature["d_floor"] == 0.5
     assert signature["d_pad"] == 3.0
+
+
+def test_adaptive_thin_slab_blocked_parity_serial_and_batch() -> None:
+    """Thin-slab adaptive mode rejects blocked poses in serial and batch."""
+    from ase.build import fcc111, molecule
+
+    from adsorption import (
+        AdsorptionConfigurationGenerator,
+        AdsorptionConfigurationPipeline,
+        GeometryFilter,
+    )
+    from adsorption.utils.rdutils import atoms_from_smiles
+
+    octa = atoms_from_smiles("CCCCCCCC", seed=0)
+    slab = fcc111("Cu", (4, 4, 3), vacuum=4.0, orthogonal=True, periodic=True)
+    top = [int(np.argmax(slab.positions[:, 2]))]
+    gen = AdsorptionConfigurationGenerator(
+        slab,
+        top,
+        octa,
+        n_oa=16,
+        n_rot=16,
+        n_d=2,
+        hemisphere=True,
+        d_mode="adaptive",
+    )
+    screen = GeometryFilter()
+    unblocked = 0
+    for trial in gen.generate():
+        v = screen.evaluate(trial)
+        if trial.meta["blocked"]:
+            assert not v.accepted and v.reason == "blocked"
+        else:
+            unblocked += 1
+            assert v.accepted
+    assert unblocked >= 20
+
+    gen_blk = AdsorptionConfigurationGenerator(
+        slab,
+        top,
+        molecule("C6H6"),
+        n_oa=12,
+        n_rot=4,
+        n_d=2,
+        d_mode="adaptive",
+        d_pad=0.0,
+    )
+    pipe = AdsorptionConfigurationPipeline(gen_blk, [GeometryFilter()])
+    for rec in pipe.run():
+        if rec.trial.meta["blocked"]:
+            assert rec.first_failed == "GeometryFilter"
+            assert rec.verdicts[0].reason == "blocked"
+
+
+def test_include_normal_fallback_and_terminal_anchor_d_hi() -> None:
+    """include_normal restores normal on misses; terminal anchor widens d_hi."""
+    from ase.build import fcc111, molecule
+
+    from adsorption import AdsorptionConfigurationGenerator
+    from adsorption.geometry.site import build_site
+    from adsorption.utils.rdutils import atoms_from_smiles
+
+    slab = fcc111("Cu", (4, 4, 3), vacuum=4.0, orthogonal=True, periodic=True)
+    bot = [int(np.argmin(slab.positions[:, 2]))]
+    site_bot = build_site(slab, bot)
+    gen_benz = AdsorptionConfigurationGenerator(
+        slab, bot, molecule("C6H6"), n_oa=1, n_rot=1, n_d=1
+    )
+    s_one = Sampling(
+        n_oa=1, n_rot=1, n_d=2, hemisphere=True, include_normal=True
+    )
+    bound_one = s_one.bind(gen_benz.rigids[0], site_bot)
+    assert bound_one.n_oa == 1
+    np.testing.assert_allclose(
+        bound_one.directions[0], site_bot.normal, atol=1e-12
+    )
+
+    octa = atoms_from_smiles("CCCCCCCC", seed=0)
+    top = [int(np.argmax(slab.positions[:, 2]))]
+    gen_com = AdsorptionConfigurationGenerator(
+        slab,
+        top,
+        octa,
+        n_oa=4,
+        n_rot=1,
+        n_d=2,
+        hemisphere=True,
+        d_mode="adaptive",
+        anchor="com",
+    )
+    gen_end = AdsorptionConfigurationGenerator(
+        slab,
+        top,
+        octa,
+        n_oa=4,
+        n_rot=1,
+        n_d=2,
+        hemisphere=True,
+        d_mode="adaptive",
+        anchor=0,
+    )
+    assert (
+        gen_end._components[0].adsorbate.d_hi
+        > gen_com._components[0].adsorbate.d_hi + 2.0
+    )
+
+
+def test_adaptive_contact_return_ceiling_without_mask_and_validation() -> None:
+    """return_ceiling=True without mask matches upper-root d*; mask gated."""
+    offsets = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, -5.0]])
+    sub_nums = np.array([29, 29])
+    dirs = np.array([[0.0, 0.0, 1.0]])
+    body = np.array([[0.0, 0.0, 0.0]])
+    body_nums = np.array([8])
+
+    d_plain = adaptive_contact(offsets, sub_nums, dirs, body, body_nums)
+    d_pair, d_ceil = adaptive_contact(
+        offsets, sub_nums, dirs, body, body_nums, return_ceiling=True
+    )
+    np.testing.assert_allclose(d_pair, d_plain, atol=1e-12)
+    assert np.all(np.isinf(d_ceil) & (d_ceil > 0))
+
+    with pytest.raises(ValueError, match="return_ceiling=True"):
+        adaptive_contact(
+            offsets,
+            sub_nums,
+            dirs,
+            body,
+            body_nums,
+            ceiling_mask=np.array([False, True]),
+            return_ceiling=False,
+        )

@@ -138,13 +138,23 @@ def fingerprint(
     sub_pos = np.asarray(atoms.positions[:n_substrate], dtype=float)
     ads_pos = np.asarray(atoms.positions[n_substrate:], dtype=float)
 
-    tree = _substrate_tree(sub_pos, cell, pbc, float(r_cut))
-    owner, ads_idx, distance = tree.query_raw(ads_pos)
-    if len(distance):
-        within = distance < float(r_cut)
-        owner = owner[within]
-        ads_idx = ads_idx[within]
-        distance = distance[within]
+    s_cut = float(r_cut) if shell_cut is None else float(shell_cut)
+    if include_substrate_shell and (not np.isfinite(s_cut) or s_cut <= 0.0):
+        raise ValueError(f"shell_cut must be positive, got {shell_cut!r}.")
+    query_cut = (
+        max(float(r_cut), s_cut) if include_substrate_shell else float(r_cut)
+    )
+    tree = _substrate_tree(sub_pos, cell, pbc, query_cut)
+    raw_owner, raw_ads_idx, raw_distance = tree.query_raw(ads_pos)
+    if len(raw_distance):
+        within = raw_distance < float(r_cut)
+        owner = raw_owner[within]
+        ads_idx = raw_ads_idx[within]
+        distance = raw_distance[within]
+    else:
+        owner = raw_owner
+        ads_idx = raw_ads_idx
+        distance = raw_distance
     hit_sub_z = sub_numbers[owner]
     hit_ads_z = ads_numbers[ads_idx]
 
@@ -170,13 +180,20 @@ def fingerprint(
                 blocks.append(_padded(values[mask], length, r_cut))
 
     if include_substrate_shell:
-        s_cut = float(r_cut) if shell_cut is None else float(shell_cut)
-        if not np.isfinite(s_cut) or s_cut <= 0.0:
-            raise ValueError(f"shell_cut must be positive, got {shell_cut!r}.")
-        if len(owner):
-            shell_ids = np.unique(owner[distance <= s_cut])
+        if len(raw_owner):
+            in_shell = raw_distance < s_cut
+            sh_owners = raw_owner[in_shell]
+            sh_dists = raw_distance[in_shell]
+            if len(sh_owners):
+                shell_ids, inv = np.unique(sh_owners, return_inverse=True)
+                min_d_ads = np.full(len(shell_ids), np.inf, dtype=float)
+                np.minimum.at(min_d_ads, inv, sh_dists)
+            else:
+                shell_ids = np.empty(0, dtype=int)
+                min_d_ads = np.empty(0, dtype=float)
         else:
             shell_ids = np.empty(0, dtype=int)
+            min_d_ads = np.empty(0, dtype=float)
         if len(shell_ids) > 1:
             sh_pos = sub_pos[shell_ids]
             sh_num = sub_numbers[shell_ids]
@@ -184,7 +201,16 @@ def fingerprint(
             s_delta = sh_pos[s_cols] - sh_pos[s_rows]
             if is_periodic(cell, pbc):
                 s_delta = displacements_mic(s_delta, cell, pbc)
-            s_vals = np.linalg.norm(s_delta, axis=1)
+            s_raw = np.minimum(np.linalg.norm(s_delta, axis=1), float(r_cut))
+            # Continuous taper into r_cut over [0.75 * s_cut, s_cut] prevents
+            # abrupt discontinuities when a substrate atom crosses shell_cut.
+            taper = np.clip(
+                (min_d_ads - 0.75 * s_cut) / max(0.25 * s_cut, 1e-12),
+                0.0,
+                1.0,
+            )
+            pair_taper = np.maximum(taper[s_rows], taper[s_cols])
+            s_vals = (1.0 - pair_taper) * s_raw + pair_taper * float(r_cut)
             for position, left in enumerate(sub_elements):
                 for right in sub_elements[position:]:
                     mask = (
@@ -244,6 +270,10 @@ def cluster_minima(
     energy = np.asarray(energies, dtype=float)
     if matrix.ndim != 2 or len(matrix) != len(energy):
         raise ValueError("fingerprints and energies must have equal lengths.")
+    if not np.all(np.isfinite(energy)):
+        raise ValueError("energies must be finite.")
+    if not np.all(np.isfinite(matrix)):
+        raise ValueError("fingerprints must be finite.")
     if tau_f < 0.0 or tau_e < 0.0:
         raise ValueError("tau_f and tau_e must not be negative.")
     if linkage not in ("medoid", "complete", "single"):
@@ -258,48 +288,61 @@ def cluster_minima(
 
     if linkage == "medoid":
         labels = np.empty(count, dtype=int)
-        medoid_ids: list[int] = []
-        medoid_fps: list[np.ndarray] = []
-        medoid_e: list[float] = []
+        n_dim = int(matrix.shape[1])
+        medoid_fps = np.empty((count, n_dim), dtype=float)
+        medoid_e = np.empty(count, dtype=float)
+        n_clusters = 0
+        lo = 0
         for idx in order.tolist():
             fp_i = matrix[idx]
             e_i = float(energy[idx])
+            while lo < n_clusters and abs(e_i - float(medoid_e[lo])) > tau_e:
+                lo += 1
             assigned = -1
-            for cid, (m_e, m_fp) in enumerate(
-                zip(medoid_e, medoid_fps, strict=True)
-            ):
-                if abs(e_i - m_e) > tau_e:
-                    continue
-                if float(np.abs(fp_i - m_fp).max()) <= tau_f:
-                    assigned = cid
-                    break
+            if lo < n_clusters:
+                active = medoid_fps[lo:n_clusters]
+                hits = np.max(np.abs(active - fp_i), axis=1) <= tau_f
+                if bool(np.any(hits)):
+                    assigned = lo + int(np.argmax(hits))
             if assigned < 0:
-                assigned = len(medoid_ids)
-                medoid_ids.append(idx)
-                medoid_fps.append(fp_i)
-                medoid_e.append(e_i)
+                assigned = n_clusters
+                medoid_fps[assigned] = fp_i
+                medoid_e[assigned] = e_i
+                n_clusters += 1
             labels[idx] = assigned
         return labels
 
     if linkage == "complete":
         labels = np.empty(count, dtype=int)
-        clusters: list[list[int]] = []
+        n_dim = int(matrix.shape[1])
+        # For L-inf complete linkage, max_{m in C} ||x - fp_m||_inf equals
+        # max_d max(|x_d - min_m fp_{m,d}|, |max_m fp_{m,d} - x_d|).
+        c_min_fp = np.empty((count, n_dim), dtype=float)
+        c_max_fp = np.empty((count, n_dim), dtype=float)
+        c_min_e = np.empty(count, dtype=float)
+        n_clusters = 0
+        lo = 0
         for idx in order.tolist():
             fp_i = matrix[idx]
             e_i = float(energy[idx])
+            while lo < n_clusters and abs(e_i - float(c_min_e[lo])) > tau_e:
+                lo += 1
             assigned = -1
-            for cid, members in enumerate(clusters):
-                mem_e = energy[members]
-                if float(np.abs(mem_e - e_i).max()) > tau_e:
-                    continue
-                if float(np.abs(matrix[members] - fp_i).max()) <= tau_f:
-                    assigned = cid
-                    break
+            if lo < n_clusters:
+                d_lo = np.abs(fp_i - c_min_fp[lo:n_clusters])
+                d_hi = np.abs(c_max_fp[lo:n_clusters] - fp_i)
+                hits = np.max(np.maximum(d_lo, d_hi), axis=1) <= tau_f
+                if bool(np.any(hits)):
+                    assigned = lo + int(np.argmax(hits))
             if assigned < 0:
-                assigned = len(clusters)
-                clusters.append([idx])
+                assigned = n_clusters
+                c_min_fp[assigned] = fp_i
+                c_max_fp[assigned] = fp_i
+                c_min_e[assigned] = e_i
+                n_clusters += 1
             else:
-                clusters[assigned].append(idx)
+                np.minimum(c_min_fp[assigned], fp_i, out=c_min_fp[assigned])
+                np.maximum(c_max_fp[assigned], fp_i, out=c_max_fp[assigned])
             labels[idx] = assigned
         return labels
 
@@ -421,6 +464,8 @@ def classify_motifs_and_basins(
     energy = np.asarray(energies, dtype=float)
     if len(structures) != len(energy):
         raise ValueError("structures and energies must have equal lengths.")
+    if not np.all(np.isfinite(energy)):
+        raise ValueError("energies must be finite.")
     if tau_f < 0.0 or tau_e < 0.0:
         raise ValueError("tau_f and tau_e must not be negative.")
     count = len(structures)

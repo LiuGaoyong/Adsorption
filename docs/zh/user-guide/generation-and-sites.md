@@ -28,7 +28,17 @@ Process A 将确定性吸附候选构型构造为五个物理维度的笛卡尔�
 
 ## 等角覆盖半径采样阶梯（`L1`–`L5`）
 
-为避免分别手动调参 `n_oa`、`n_rot` 与 `d_step`，`adsorption 0.4` 引入单一物理参数——目标等角覆盖半径 $\theta_{\mathrm{cov}}$（单位：度），通过 `coverage_radius_to_grid` 与五档标准阶梯（`LADDER_RUNGS` / `Sampling.from_ladder`）协同反演三组网格点数：
+为避免分别手动调参 `n_oa`、`n_rot` 与 `d_step`，`adsorption 0.4` 提供五档按凸包精确等角覆盖半径 $\theta_{\mathrm{cov}}$ 配对的标准阶梯（`LADDER_RUNGS` / `Sampling.from_ladder`，$S^2$ 球面 Fibonacci 方向与 $\mathrm{SO}(3)$ Super-Fibonacci 旋转的覆盖半径误差不超过 $0.2^\circ$），并保留 `coverage_radius_to_grid` 用于任意自定义角度的解析反演：
+
+| 阶梯 | `n_oa` | `n_rot` | $\theta_{\mathrm{cov}}$ (°) | `d_step` (Å) |
+| --- | ---: | ---: | ---: | ---: |
+| `L1` | 7 | 71 | 58.6 | 0.50 |
+| `L2` | 12 | 141 | 45.1 | 0.35 |
+| `L3` | 25 | 438 | 31.3 | 0.25 |
+| `L4` | 50 | 1116 | 22.2 | 0.20 |
+| `L5` | 100 | 3200 | 15.6 | 0.15 |
+
+对于 `coverage_radius_to_grid` 中的自定义目标角度：
 
 - 在 $S^2$ 上，半径为 $\theta$ 的球冠面积为 $2\pi(1 - \cos\theta)$，由此确定 $N_{OA}(\theta)$；
 - 在 $SO(3)$ 上（半角坐标 $r = \theta/2$ 下 $\mathbb{R}P^3$ 总体积为 $\pi^2$），测地球体积 $\frac{4}{3}\pi(\theta/2)^3$ 确定 $N_{\mathrm{rot}}(\theta)$；

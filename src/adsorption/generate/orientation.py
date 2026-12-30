@@ -91,8 +91,29 @@ def build_orientation(
     if resolved == "fixed":
         return resolved, FixedRotation()
     if resolved == "s2":
-        return resolved, ShortestArcSet(
-            np.array([0.0, 0.0, 1.0]) if axis is None else axis,
-            int(n),
-        )
+        if axis is None:
+            evals, evecs = adsorbate.get_moments_of_inertia(vectors=True)
+            # Linear/prolate rods have I0 << I1 ~= I2 (axis = evecs[0]);
+            # oblate symmetric tops have I0 ~= I1 < I2 (axis = evecs[2]).
+            axis_idx = (
+                0 if (evals[1] - evals[0]) >= (evals[2] - evals[1]) else 2
+            )
+            principal = np.asarray(evecs[axis_idx], dtype=float)
+            norm = float(np.linalg.norm(principal))
+            if np.isfinite(norm) and norm > 1e-12:
+                principal = principal / norm
+                max_abs = float(np.max(np.abs(principal)))
+                # Canonicalize eigenvector sign deterministically (prefer +z,
+                # then +y, then +x on ties) so results do not vary by LAPACK.
+                for comp in (2, 1, 0):
+                    if abs(principal[comp]) >= max_abs - 1e-9:
+                        if principal[comp] < 0.0:
+                            principal = -principal
+                        break
+                ref_axis = principal
+            else:
+                ref_axis = np.array([0.0, 0.0, 1.0])
+        else:
+            ref_axis = axis
+        return resolved, ShortestArcSet(ref_axis, int(n))
     return resolved, SuperFibonacciSO3(int(n), axis=axis)

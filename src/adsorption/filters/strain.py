@@ -10,6 +10,7 @@ overcrowded configurations before expensive MLIP/DFT relaxations.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Any, ClassVar, Literal
 
@@ -29,8 +30,12 @@ from adsorption.base import (
     Trial,
     Verdict,
 )
+from adsorption.geometry.mic import is_periodic, unwrap_mst
 
 __all__ = ["AdsorbateStrainFilter"]
+
+_MONOMER_CACHE_LIMIT = 1024
+"""Maximum isolated monomer reference energies retained per filter instance."""
 
 
 class _FallbackPowerRepulsionForm(PairForm):
@@ -246,6 +251,24 @@ class _FallbackMie(PairwisePotential):
         return params
 
 
+def _monomer_key(
+    numbers: np.ndarray, unwrapped: np.ndarray
+) -> tuple[bytes, bytes]:
+    """Return a rigid-motion-invariant cache key for one unwrapped monomer."""
+    num_bytes = np.ascontiguousarray(numbers, dtype=np.int64).tobytes()
+    m = len(unwrapped)
+    if m <= 1:
+        return (num_bytes, b"")
+    if m == 2:
+        d = float(np.linalg.norm(unwrapped[1] - unwrapped[0]))
+        q = np.array([int(round(d * 1e9))], dtype=np.int64)
+        return (num_bytes, q.tobytes())
+    iu, ju = np.triu_indices(m, k=1)
+    dists = np.linalg.norm(unwrapped[ju] - unwrapped[iu], axis=-1)
+    q = np.rint(dists * 1e9).astype(np.int64)
+    return (num_bytes, q.tobytes())
+
+
 def _fallback_adsorbate_strain_energy(
     atoms: Atoms,
     is_adsorbate: Sequence[bool] | np.ndarray,
@@ -268,6 +291,8 @@ def _fallback_adsorbate_strain_energy(
     total_e = float(potential.energy(ads_sub))
     if adsorbate_groups is None:
         return total_e
+    cell = np.asarray(atoms.cell.array, dtype=float)
+    pbc = np.asarray(atoms.pbc, dtype=bool)
     self_e = 0.0
     for grp in adsorbate_groups:
         idx = np.asarray(grp, dtype=int).reshape(-1)
@@ -275,6 +300,8 @@ def _fallback_adsorbate_strain_energy(
             continue
         mol = atoms[idx]
         mol.calc = None
+        if len(mol) > 1 and is_periodic(cell, pbc):
+            mol.set_positions(unwrap_mst(mol.positions, cell, pbc))
         mol.set_pbc(False)
         self_e += float(potential.energy(mol))
     return total_e - self_e
@@ -291,17 +318,28 @@ def _build_strain_potential(
 ) -> Any:
     """Build native ``ArrayFF`` strain potential or ``0.4.1`` fallback."""
     if model == "mie":
-        rep_val = (
-            float(exponent)
-            if float(exponent) > float(m_exponent)
-            else 12.0
-        )
+        rep_val = float(exponent)
+        att_val = float(m_exponent)
+        if not (
+            np.isfinite(rep_val)
+            and np.isfinite(att_val)
+            and rep_val > att_val > 0.0
+        ):
+            raise ValueError(
+                "model='mie' requires finite exponent > m_exponent > 0, "
+                f"got exponent={exponent!r}, m_exponent={m_exponent!r}."
+            )
         mie_cls: Any = (
             None if force_fallback else getattr(_aff_pairwise, "Mie", None)
         )
         if mie_cls is not None:
-            return mie_cls(m=rep_val, n=float(m_exponent), backend="numpy")
-        return _FallbackMie(m=rep_val, n=float(m_exponent), backend="numpy")
+            return mie_cls(m=rep_val, n=att_val, backend="numpy")
+        return _FallbackMie(m=rep_val, n=att_val, backend="numpy")
+    exp_val = float(exponent)
+    if not np.isfinite(exp_val) or exp_val <= 0.0:
+        raise ValueError(
+            f"power_repulsion requires finite exponent > 0, got {exponent!r}."
+        )
     rep_cls = (
         None
         if force_fallback
@@ -311,13 +349,13 @@ def _build_strain_potential(
         return rep_cls(
             strength=float(strength),
             cutoff=float(cutoff),
-            n=float(exponent),
+            n=exp_val,
             backend="numpy",
         )
     return _FallbackPowerRepulsion(
         strength=float(strength),
         cutoff=float(cutoff),
-        n=float(exponent),
+        n=exp_val,
         backend="numpy",
     )
 
@@ -376,7 +414,7 @@ class AdsorbateStrainFilter(AdsorptionConfigurationFilterABC):
         max_strain: float = 0.5,
         *,
         model: Literal["power_repulsion", "mie"] = "power_repulsion",
-        exponent: float = 3.0,
+        exponent: float | None = None,
         m_exponent: float = 6.0,
         strength: float = 0.1,
         cutoff: float = 6.0,
@@ -390,8 +428,8 @@ class AdsorbateStrainFilter(AdsorptionConfigurationFilterABC):
             max_strain: Upper threshold on lateral strain energy in eV.
             model: Pairwise potential family (``"power_repulsion"`` or
                 ``"mie"``) when ``potential`` is ``None``.
-            exponent: Repulsive exponent ``n`` (default ``3.0`` for
-                ``power_repulsion``, ``12.0`` typical for ``mie``).
+            exponent: Repulsive exponent ``n`` (defaults to ``3.0`` for
+                ``power_repulsion`` and ``12.0`` for ``mie``).
             m_exponent: Attractive exponent ``m`` when ``model="mie"``.
             strength: Repulsive prefactor in eV for ``PowerRepulsion``.
             cutoff: Pairwise interaction cutoff in Angstrom.
@@ -416,7 +454,12 @@ class AdsorbateStrainFilter(AdsorptionConfigurationFilterABC):
             )
         self.max_strain = float(max_strain)
         self.model: Literal["power_repulsion", "mie"] = model
-        self.exponent = float(exponent)
+        resolved_exp = (
+            (12.0 if model == "mie" else 3.0)
+            if exponent is None
+            else float(exponent)
+        )
+        self.exponent = resolved_exp
         self.m_exponent = float(m_exponent)
         self.strength = float(strength)
         self.cutoff = float(cutoff)
@@ -430,20 +473,70 @@ class AdsorbateStrainFilter(AdsorptionConfigurationFilterABC):
                 strength=self.strength,
                 cutoff=self.cutoff,
             )
+        self._monomer_cache: OrderedDict[tuple[bytes, bytes], float] = (
+            OrderedDict()
+        )
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop monomer reference-energy cache before pickling."""
+        state = dict(self.__dict__)
+        state.pop("_monomer_cache", None)
+        return state
+
+    def _monomer_energy(
+        self,
+        numbers: np.ndarray,
+        positions: np.ndarray,
+        cell: np.ndarray,
+        pbc: np.ndarray,
+    ) -> float:
+        """Return cached isolated monomer energy after MIC unwrapping."""
+        cache = getattr(self, "_monomer_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._monomer_cache = cache
+        unwrapped = unwrap_mst(positions, cell, pbc)
+        key = _monomer_key(numbers, unwrapped)
+        cached = cache.get(key)
+        if cached is not None:
+            cache.move_to_end(key)
+            return cached
+        mol = Atoms(numbers=numbers, positions=unwrapped, pbc=False)
+        val = float(self.potential.energy(mol))
+        cache[key] = val
+        if len(cache) > _MONOMER_CACHE_LIMIT:
+            cache.popitem(last=False)
+        return val
 
     def _evaluate(self, trial: Trial) -> Verdict:
         """Compute lateral adsorbate strain energy and compare to ceiling."""
         atoms = trial.atoms
         n_clean = trial.n_clean_substrate
-        ads_mask = np.zeros(len(atoms), dtype=bool)
-        ads_mask[n_clean:] = True
-        groups = trial.adsorbate_groups
-        e_strain = _compute_strain_energy(
-            atoms,
-            ads_mask,
-            potential=self.potential,
-            adsorbate_groups=groups,
-        )
+        n_total = len(atoms)
+        if n_clean >= n_total:
+            e_strain = 0.0
+        else:
+            groups = trial.adsorbate_groups
+            positions = np.asarray(atoms.positions, dtype=float)
+            numbers = np.asarray(atoms.numbers, dtype=int)
+            cell = np.asarray(atoms.cell.array, dtype=float)
+            pbc = np.asarray(atoms.pbc, dtype=bool)
+            ads_sub = Atoms(
+                numbers=numbers[n_clean:],
+                positions=positions[n_clean:],
+                cell=cell,
+                pbc=pbc,
+            )
+            total_e = float(self.potential.energy(ads_sub))
+            self_e = 0.0
+            for grp in groups:
+                idx = np.asarray(grp, dtype=int).reshape(-1)
+                if idx.size == 0:
+                    continue
+                self_e += self._monomer_energy(
+                    numbers[idx], positions[idx], cell, pbc
+                )
+            e_strain = total_e - self_e
         if not np.isfinite(e_strain):
             return Verdict(False, e_strain, "nan", None)
         accepted = e_strain <= self.max_strain

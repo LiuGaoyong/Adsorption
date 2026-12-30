@@ -39,6 +39,7 @@ uv run pytest -n auto
 
 | `adsorption` | Python | `graphatoms` | `arrayff` | 主要变化 |
 | --- | --- | --- | --- | --- |
+| `0.4.1` | `3.12–3.13` | `>=4.2.0` | `>=0.4.1` | 参差 `adsorbate_groups` extxyz 安全往返、MPI 单会话与续算修复、统一 `O(m^2)` `unwrap_mst`、公开位点 API、`include_polar_xh=True` 默认值、`pre_relax_dedup` 与小晶胞缓存 |
 | `0.4.0` | `3.12–3.13` | `>=4.2.0` | `>=0.4.1` | `L1`–`L5` 采样阶梯、`RotamerEnsemble`、零 `Atoms` 批量筛选、`SequentialAdsorptionRunner`、Boltzmann 系综与 GCMC 桥接 |
 | `0.3.3` | `3.12–3.13` | `4.1.0` | `0.2.0–0.3.0` | 刚性底物 BLISS 与局域 BLISS 去重 |
 | `0.3.2` | `3.12–3.13` | `4.0.0` | `0.2.0–0.3.0` | 适配 `graphatoms 4.0` 与 `arrayff>=0.2` |

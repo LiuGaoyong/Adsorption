@@ -37,7 +37,6 @@ from adsorption.runner.config import _instantiate
 from adsorption.utils.rdutils import (
     atoms_from_smiles,
     rdkit_graph,
-    smiles_from_mol,
 )
 
 __all__ = ["build_generator"]
@@ -65,9 +64,12 @@ def _adsorbate_parts(
         "conformer_seed": node.pop("conformer_seed", 20261030),
         "prune_rmsd": node.pop("prune_rmsd", 0.5),
         "charge": node.pop("charge", 0),
-        "dihedrals": node.pop("dihedrals", 3),
+        "dihedrals": node.pop("dihedrals", "auto"),
         "max_rotamers": node.pop("max_rotamers", 64),
         "filter_clashes": node.pop("filter_clashes", False),
+        "clash_scale": node.pop("clash_scale", 0.65),
+        "include_polar_xh": node.pop("include_polar_xh", True),
+        "preserve_chirality": node.pop("preserve_chirality", False),
     }
     return node, settings
 
@@ -105,7 +107,10 @@ def _build_adsorbate_source(
     n_rotatable = 0
     try:
         mol, n_rotatable = rdkit_graph(
-            adsorbate, smiles, int(settings["charge"])
+            adsorbate,
+            smiles,
+            int(settings["charge"]),
+            include_polar_xh=bool(settings["include_polar_xh"]),
         )
     except Exception as error:  # noqa: BLE001 - best-effort detection
         _LOG.warning("Could not determine rotatable bonds: %s", error)
@@ -121,10 +126,13 @@ def _build_adsorbate_source(
                 dihedrals=settings["dihedrals"],
                 max_rotamers=int(settings["max_rotamers"]),
                 filter_clashes=bool(settings["filter_clashes"]),
+                clash_scale=float(settings["clash_scale"]),
                 seed=int(settings["conformer_seed"]),
                 anchor=anchor,
                 charge=int(settings["charge"]),
                 label_prefix=adsorbate.get_chemical_formula(),
+                include_polar_xh=bool(settings["include_polar_xh"]),
+                preserve_chirality=bool(settings["preserve_chirality"]),
             ),
             n_rotatable,
         )
@@ -148,7 +156,9 @@ def _build_adsorbate_source(
     if smiles is not None:
         source: Any = smiles
     else:
-        source = smiles_from_mol(mol)
+        # Preserve the exact atom ordering of the instantiated Atoms object
+        # so integer anchor indices stay aligned instead of SMILES-reordered.
+        source = mol
     return (
         ETKDGEnsemble(
             source,
@@ -185,6 +195,8 @@ def _build_site_source(
     if isinstance(raw, str) and raw.strip().lower() == "top_layer":
         return TopLayerSites(scale=scale, skin=skin)
     if isinstance(raw, Mapping):
+        if "_target_" in raw:
+            return _instantiate(raw, "sites")
         kind = str(raw.get("kind", "explicit")).strip().lower()
         if kind == "auto":
             return AutoSites(
@@ -291,6 +303,8 @@ def _build_sampling(protocol: Mapping[str, Any]) -> Sampling:
             d_mode=str(protocol.get("d_mode", "array")),  # type: ignore[arg-type]
             d_min=None if d_min_node is None else float(d_min_node),
             d_max=float(protocol.get("d_max", 3.0)),
+            d_min_radius_scale=float(protocol.get("d_min_radius_scale", 0.0)),
+            d_max_radius_scale=float(protocol.get("d_max_radius_scale", 0.0)),
             d_step=d_step,
             d_floor=float(protocol.get("d_floor", 0.5)),
             d_pad=float(protocol.get("d_pad", 3.0)),

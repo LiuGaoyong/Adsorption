@@ -11,7 +11,7 @@ Changelog = "https://github.com/LiuGaoyong/Adsorption/blob/main/CHANGELOG.md"
 
 [project]
 name = "adsorption"
-version = "0.4.0"
+version = "0.4.1"
 readme = "README.md"
 description = "Adsorption Based on ASE."
 keywords = ["chemistry", "adsorption"]

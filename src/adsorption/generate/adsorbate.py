@@ -621,7 +621,7 @@ class RotamerEnsemble(AdsorbateSource):
     """
 
     source: str | Atoms | object
-    dihedrals: int | float | str | Sequence[Any] = 3
+    dihedrals: int | float | str | Sequence[Any] = "auto"
     max_rotamers: int = 64
     prune_rmsd: float = 0.0
     filter_clashes: bool = False
@@ -631,6 +631,8 @@ class RotamerEnsemble(AdsorbateSource):
     anchor: Anchor | ResolvedAnchor = "com"
     label_prefix: str = "rotamer"
     deduplicate: bool = True
+    include_polar_xh: bool = True
+    preserve_chirality: bool = False
 
     OVERSAMPLE: ClassVar[int] = 4
     """Stratified candidates built per retained rotamer before pruning."""
@@ -669,7 +671,9 @@ class RotamerEnsemble(AdsorbateSource):
             int(self.charge),
             int(self.seed),
         )
-        rotors = rotatable_bonds(molecule)
+        rotors = rotatable_bonds(
+            molecule, include_polar_xh=bool(self.include_polar_xh)
+        )
         if len(rotors) == 0:
             return (
                 RigidAdsorbate(
@@ -737,15 +741,45 @@ class RotamerEnsemble(AdsorbateSource):
                     kept.append(record)
             records = kept
         if self.deduplicate:
-            seen: set[str] = set()
-            unique: list[tuple[tuple[float, ...], Atoms]] = []
-            for record in records:
-                key = canonical_key(record[1])
-                if key in seen:
-                    continue
-                seen.add(key)
-                unique.append(record)
-            records = unique
+            if self.preserve_chirality:
+                from graphatoms.geometry.itlee import (  # noqa: PLC0415
+                    itlee_equiv,
+                )
+
+                buckets: dict[str, list[Atoms]] = {}
+                unique: list[tuple[tuple[float, ...], Atoms]] = []
+                for record in records:
+                    key = canonical_key(record[1])
+                    prior = buckets.setdefault(key, [])
+                    pos = np.asarray(record[1].positions, dtype=float)
+                    nums = np.asarray(record[1].numbers, dtype=int)
+                    is_dup = any(
+                        itlee_equiv(
+                            np.asarray(other.positions, dtype=float),
+                            pos,
+                            0.05 * math.sqrt(len(pos)),
+                            ref_colors=nums,
+                            cur_colors=nums,
+                            allow_reflection=False,
+                        )
+                        is not None
+                        for other in prior
+                    )
+                    if is_dup:
+                        continue
+                    prior.append(record[1])
+                    unique.append(record)
+                records = unique
+            else:
+                seen: set[str] = set()
+                unique = []
+                for record in records:
+                    key = canonical_key(record[1])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    unique.append(record)
+                records = unique
         records = records[:cap]
         return tuple(
             RigidAdsorbate(
@@ -774,6 +808,8 @@ class RotamerEnsemble(AdsorbateSource):
             "prune_rmsd": float(self.prune_rmsd),
             "seed": int(self.seed),
             "deduplicate": bool(self.deduplicate),
+            "include_polar_xh": bool(self.include_polar_xh),
+            "preserve_chirality": bool(self.preserve_chirality),
         }
 
 

@@ -326,3 +326,186 @@ def test_fingerprint_matches_ase_neighbor_list() -> None:
         got = fingerprint(atoms, n_sub, r_cut=6.0, length=32)
         want = _ref_fingerprint(atoms, n_sub, r_cut=6.0, length=32)
         assert np.allclose(got, want, atol=1e-12)
+
+
+def test_ensemble_dft_scale_entropy_and_n_eff_semantics() -> None:
+    """DFT-scale offsets avoid cancellation; n_eff == exp(S_conf / kB)."""
+    import math
+
+    from ase.units import kB
+
+    from adsorption import boltzmann_ensemble
+
+    rel_e = np.array([0.0, 0.05, 0.12])
+    dft_e = rel_e - 5000.0
+    mults = np.array([2.0, 4.0, 1.0])
+    ens_rel = boltzmann_ensemble(rel_e, multiplicities=mults, temperature=300.0)
+    ens_dft = boltzmann_ensemble(dft_e, multiplicities=mults, temperature=300.0)
+    assert ens_dft.s_conf >= 0.0
+    assert ens_dft.s_conf == pytest.approx(ens_rel.s_conf, rel=1e-10, abs=1e-12)
+    assert ens_dft.n_eff == pytest.approx(
+        math.exp(ens_dft.s_conf / float(kB)), rel=1e-10
+    )
+    assert ens_dft.n_eff > ens_dft.n_eff_basins >= 1.0
+
+
+def test_shell_fingerprint_taper_continuity_and_cluster_minima_parity() -> None:
+    """Substrate-shell fingerprint is continuous; clustering matches brute."""
+    from ase import Atoms
+    from ase.build import fcc111
+
+    from adsorption.analysis.basins import cluster_minima
+
+    slab = fcc111("Cu", size=(3, 3, 3), vacuum=8.0)
+    slab.pbc = (True, True, False)
+    z_top = float(np.max(slab.positions[:, 2])) + 2.0
+    base = slab.copy() + Atoms("O", positions=[[1.0, 1.0, z_top]])
+    d_to_sub = np.linalg.norm(slab.positions - base.positions[-1], axis=1)
+    target_cut = float(np.sort(d_to_sub)[5])
+    fp_below = fingerprint(
+        base,
+        len(slab),
+        r_cut=6.0,
+        include_substrate_shell=True,
+        shell_cut=target_cut - 1e-4,
+    )
+    fp_above = fingerprint(
+        base,
+        len(slab),
+        r_cut=6.0,
+        include_substrate_shell=True,
+        shell_cut=target_cut + 1e-4,
+    )
+    assert float(np.max(np.abs(fp_above - fp_below))) < 1e-3
+
+    with pytest.raises(ValueError, match="finite"):
+        cluster_minima(np.zeros((2, 4)), [0.0, float("nan")])
+
+    rng = np.random.default_rng(19)
+    fps = rng.normal(0.0, 0.25, size=(120, 6))
+    en = rng.uniform(-0.3, 0.3, size=120)
+    order = np.argsort(en, kind="stable")
+    for mode in ("medoid", "complete"):
+        got = cluster_minima(fps, en, tau_f=0.45, tau_e=0.08, linkage=mode)
+        ref = np.empty(len(en), dtype=int)
+        clusters: list[list[int]] = []
+        for idx in order.tolist():
+            assigned = -1
+            for cid, mem in enumerate(clusters):
+                check = [mem[0]] if mode == "medoid" else mem
+                if float(np.abs(en[check] - en[idx]).max()) > 0.08:
+                    continue
+                if float(np.abs(fps[check] - fps[idx]).max()) <= 0.45:
+                    assigned = cid
+                    break
+            if assigned < 0:
+                assigned = len(clusters)
+                clusters.append([idx])
+            else:
+                clusters[assigned].append(idx)
+            ref[idx] = assigned
+        assert np.array_equal(got, ref)
+
+
+def test_label_inter_adsorbate_coupling_and_recall_edge_cases() -> None:
+    """Inter-adsorbate coupling, NaN filtering, n_clean_substrate, azimuth."""
+    from typing import Any
+
+    from ase import Atoms
+    from ase.build import fcc111
+
+    from adsorption.analysis.criteria import adsorbate_azimuth, nearest_site
+    from adsorption.analysis.labels import LabelThresholds, label_structure
+    from adsorption.analysis.light import budget_report, index_report
+    from adsorption.analysis.recall import analyse_runs
+
+    slab = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+    slab.pbc = (True, True, False)
+    z_top = float(np.max(slab.positions[:, 2]))
+
+    init = (
+        slab.copy()
+        + Atoms("O", positions=[[0.0, 0.0, z_top + 1.8]])
+        + Atoms("O", positions=[[2.5, 2.0, z_top + 1.8]])
+    )
+    coupled = (
+        slab.copy()
+        + Atoms("O", positions=[[1.0, 1.0, z_top + 1.8]])
+        + Atoms("O", positions=[[2.2, 1.0, z_top + 1.8]])
+    )
+    lbl = label_structure(
+        init,
+        coupled,
+        len(slab),
+        LabelThresholds(),
+        n_clean_substrate=len(slab),
+        adsorbate_groups="[[12],[13]]",
+    )
+    assert lbl["label"] == "dissociated"
+    assert lbl["n_bonds_formed"] == 1
+
+    good = slab.copy() + Atoms("O", positions=[[0.0, 0.0, z_top + 1.9]])
+    good.info.update(
+        {
+            "n_substrate": len(slab),
+            "label": "intact",
+            "converged": True,
+            "mlp_energy": -1.5,
+        }
+    )
+    bad = good.copy()
+    bad.info["mlp_energy"] = float("nan")
+    report = analyse_runs({"det/L1@0": [good, bad]})
+    assert report["runs"][0]["n_usable"] == 1
+    assert report["runs"][0]["wasted"]["non_finite_energy"] == 1
+
+    # Recall respects n_clean_substrate when pre-adsorbates exist.
+    coads = good.copy() + Atoms("O", positions=[[1.8, 1.8, z_top + 1.9]])
+    coads.info.update(
+        {
+            "n_substrate": len(slab) + 1,
+            "n_clean_substrate": len(slab),
+            "label": "intact",
+            "converged": True,
+            "mlp_energy": -2.0,
+        }
+    )
+    co_rep = analyse_runs({"det/L1@0": [coads]}, clustering="two_level")
+    assert co_rep["runs"][0]["n_usable"] == 1
+
+    cfg: dict[str, Any] = {
+        "substrate": {
+            "_target_": "ase.build.fcc111",
+            "symbol": "Cu",
+            "size": [2, 2, 3],
+            "vacuum": 8.0,
+        },
+        "adsorbate": {"_target_": "ase.build.molecule", "name": "CO"},
+        "sites": "auto",
+        "protocol": {
+            "kind": "random",
+            "seed": 3,
+            "n_oa": 4,
+            "n_rot": 2,
+            "n_d": 2,
+            "hemisphere": True,
+        },
+    }
+    idx_rep = index_report(cfg, limit=20)
+    assert idx_rep["n_index_mismatch"] == 0
+    assert idx_rep["partition_ok"] is True
+    assert idx_rep["n_distinct_triples"] == idx_rep["n_examined"]
+    bud_rep = budget_report(cfg, limit=20)
+    assert bud_rep["n_examined"] == 20
+
+    vert_co = slab.copy() + Atoms(
+        "CO",
+        positions=[[0.0, 0.0, z_top + 1.9], [0.0, 0.0, z_top + 3.05]],
+    )
+    with pytest.raises(ValueError, match="non-vertical"):
+        adsorbate_azimuth(vert_co, len(slab))
+
+    far_ads = slab.copy() + Atoms("O", positions=[[100.0, 100.0, z_top + 1.9]])
+    far_ads.pbc = (False, False, False)
+    kind, dist = nearest_site(far_ads, len(slab))
+    assert kind in {"top", "bridge", "fcc", "hcp"} and dist > 0.0

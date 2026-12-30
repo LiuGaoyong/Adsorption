@@ -216,7 +216,7 @@ def _adsorbate_only(atoms: Atoms, storage: _Storage) -> bool:
 
 def _provenance(meta: Mapping[str, Any], index: int) -> dict[str, Any]:
     """Return the row data that identifies one accepted structure."""
-    data = {
+    data: dict[str, Any] = {
         "index": int(index),
         "site": int(meta.get("site", 0)),
         "conformer": int(meta.get("conformer", 0)),
@@ -231,6 +231,15 @@ def _provenance(meta: Mapping[str, Any], index: int) -> dict[str, Any]:
     energy = meta.get("relaxed_energy")
     if energy is not None:
         data["relaxed_energy"] = float(energy)
+    if "n_clean_substrate" in meta and meta["n_clean_substrate"] is not None:
+        data["n_clean_substrate"] = int(meta["n_clean_substrate"])
+    if "adsorbate_groups" in meta and meta["adsorbate_groups"] is not None:
+        groups = [
+            [int(i) for i in grp] for grp in meta["adsorbate_groups"]
+        ]
+        data["adsorbate_groups_json"] = json.dumps(
+            groups, separators=(",", ":")
+        )
     return data
 
 
@@ -267,8 +276,8 @@ def _compact_row(
                 shift = raw_pos[:n_substrate] - atoms.positions[:n_substrate]
                 moved = bool(np.abs(shift).max() > _SUBSTRATE_TOLERANCE)
     data = _provenance(meta, trial.index)
+    data["n_substrate"] = n_substrate
     if storage.structures == "adsorbate" and not moved:
-        data["n_substrate"] = n_substrate
         data["natoms_adsorbate"] = n_adsorbate
         ads_pos = (
             np.array(positions[-n_adsorbate:], dtype=float, copy=True)
@@ -318,13 +327,13 @@ def _row_payload(
         when the policy says so) and the row data.
     """
     data = _provenance(trial.meta, trial.index)
+    n_substrate = int(trial.natoms_substrate)
+    data["n_substrate"] = n_substrate
     if not _adsorbate_only(atoms, storage):
         stored = atoms.copy()
         stored.info = {}
         return stored, data
-    n_substrate = int(trial.natoms_substrate)
     n_adsorbate = int(trial.natoms_adsorbate)
-    data["n_substrate"] = n_substrate
     data["natoms_adsorbate"] = n_adsorbate
     stored = atoms[-n_adsorbate:]
     stored.info = {}
@@ -366,9 +375,16 @@ def _row_to_xyz_frame(
     info = {
         key: value
         for key, value in data.items()
-        if key not in {"natoms_adsorbate", "relaxed_energy"}
+        if key
+        not in {
+            "natoms_adsorbate",
+            "relaxed_energy",
+            "adsorbate_groups_json",
+        }
     }
-    info["n_substrate"] = n_substrate
+    info["n_substrate"] = int(data.get("n_substrate", n_substrate))
+    if "adsorbate_groups_json" in data:
+        info["adsorbate_groups"] = str(data["adsorbate_groups_json"])
     if "relaxed_energy" in data:
         info["lj_energy"] = float(data["relaxed_energy"])
     info.update(extra)

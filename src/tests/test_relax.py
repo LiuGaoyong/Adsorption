@@ -8,12 +8,15 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import numpy as np
 import pytest
-from helpers import slab_with_co
+from ase import Atoms
+from ase.build import fcc111, molecule
 from ase.calculators.emt import EMT
 from ase.io import read, write
+from helpers import slab_with_co
 
 from adsorption.analysis import analyse_runs, load_run, write_report
 from adsorption.analysis.recall import ENERGY_KEY
@@ -518,3 +521,221 @@ def test_mpi_relax_matches_serial_mocked(
     parallel, parallel_refs = _engine_energies(tmp_path, "mpi")
     assert np.allclose(parallel, serial, atol=1e-8)
     _assert_references_close(serial_refs, parallel_refs)
+
+
+def test_resume_salvages_tail_but_rejects_middle_corruption(
+    tmp_path: Path,
+) -> None:
+    """Salvage torn tail frames; fail loudly on corrupt middle frames."""
+    from adsorption.relax.relax import (
+        _done_frames,
+        _reconcile_resume_xyz,
+    )
+
+    # JSONL with valid last line lacking trailing newline heals cleanly.
+    jsonl = tmp_path / "relax.jsonl"
+    jsonl.write_text(
+        json.dumps({"frame": 0, "label": "intact"}), encoding="utf-8"
+    )
+    assert _done_frames(jsonl) == {0}
+    assert jsonl.read_text(encoding="utf-8").endswith("\n")
+
+    # Torn JSONL tail drops only the partial line.
+    jsonl.write_text(
+        json.dumps({"frame": 0, "label": "intact"})
+        + "\n"
+        + '{"frame": 1, "bad',
+        encoding="utf-8",
+    )
+    assert _done_frames(jsonl) == {0}
+    assert len(jsonl.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Torn extxyz tail is salvaged.
+    xyz_tail = tmp_path / "tail.xyz"
+    a0 = Atoms("CO", positions=[[0, 0, 0], [0, 0, 1.15]])
+    a0.info["frame"] = 0
+    write(str(xyz_tail), [a0], format="extxyz")
+    with xyz_tail.open("a", encoding="utf-8") as fh:
+        fh.write("2\nProperties=species:S:1:pos:R:3 frame=1\nC 0 0 0\n")
+    _reconcile_resume_xyz(xyz_tail, {0})
+    recovered = list(read(str(xyz_tail), index=":"))
+    assert len(recovered) == 1 and int(recovered[0].info["frame"]) == 0
+
+    # Corrupt middle frame followed by valid frame must raise ValueError.
+    xyz_mid = tmp_path / "mid.xyz"
+    a2 = a0.copy()
+    a2.info["frame"] = 2
+    write(str(xyz_mid), [a0], format="extxyz")
+    with xyz_mid.open("a", encoding="utf-8") as fh:
+        fh.write("2\nframe=1\nC BAD_X 0 0\nO 0 0 1.15\n")
+    write(str(xyz_mid), [a2], format="extxyz", append=True)
+    with pytest.raises(ValueError, match="before end of file"):
+        _reconcile_resume_xyz(xyz_mid, {0, 2})
+
+
+def test_ragged_adsorbate_groups_extxyz_roundtrip_and_prerelax(
+    tmp_path: Path,
+) -> None:
+    """Ragged co-adsorbate groups round-trip via extxyz and run lj_prerelax."""
+    from adsorption._json import encode_adsorbate_groups
+    from adsorption.relax.relax import lj_prerelax
+
+    slab = fcc111("Cu", size=(2, 2, 2), vacuum=8.0)
+    n_sub = len(slab)
+    co = molecule("CO")
+    co.translate(slab.positions[-1] + np.array([0.0, 0.0, 2.0]))
+    h2o = molecule("H2O")
+    h2o.translate(slab.positions[-2] + np.array([0.0, 0.0, 2.2]))
+    comb = slab.copy() + co + h2o
+    groups = [[n_sub, n_sub + 1], [n_sub + 2, n_sub + 3, n_sub + 4]]
+    comb.info.clear()
+    comb.info["n_substrate"] = n_sub
+    comb.info["n_clean_substrate"] = n_sub
+    comb.info["adsorbate_groups"] = encode_adsorbate_groups(groups)
+
+    in_xyz = tmp_path / "ragged.xyz"
+    write(str(in_xyz), [comb], format="extxyz")
+    out_dir = tmp_path / "ragged_out"
+    settings = RelaxSettings(
+        calculator="emt",
+        fmax=0.5,
+        max_steps=1,
+        fix_substrate=True,
+        lj_prerelax=True,
+        lj_max_steps=2,
+    )
+    summary = run_relax([in_xyz], out_dir, settings, engine="serial")
+    assert summary["n_relaxed"] == 1
+    assert summary["labels"].get("failed", 0) == 0
+    rec = json.loads((out_dir / "relax.jsonl").read_text(encoding="utf-8"))
+    assert rec["label"] != "failed"
+    reread = read(str(out_dir / "relaxed.xyz"), index=0)
+    assert json.loads(reread.info["adsorbate_groups"]) == groups
+
+    # Multi-group lj_prerelax also accepts JSON string directly.
+    a_lj = comb.copy()
+    lj_info = lj_prerelax(
+        a_lj,
+        n_sub,
+        RelaxSettings(calculator="emt", lj_max_steps=2),
+        adsorbate_groups=comb.info["adsorbate_groups"],
+    )
+    assert np.isfinite(float(lj_info["lj_energy"]))
+
+
+def test_lj_prerelax_marks_exact_overlap_unconverged() -> None:
+    """Non-finite LJ energy at r == 0 must set lj_converged=False."""
+    from adsorption.relax.relax import lj_prerelax
+
+    slab = fcc111("Cu", size=(2, 2, 2), vacuum=8.0)
+    overlap = slab.copy() + Atoms("O", positions=[slab.positions[-1].copy()])
+    info = lj_prerelax(
+        overlap,
+        len(slab),
+        RelaxSettings(calculator="emt", lj_max_steps=1),
+    )
+    assert info["lj_converged"] is False
+
+
+def test_reference_plan_splits_coadsorbate_groups_and_seed_isolation(
+    tmp_path: Path,
+) -> None:
+    """_reference_plan splits multi-group adsorbates; seed_from stays clean."""
+    from adsorption.relax.relax import _reference_plan
+
+    slab = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+    slab.pbc = (True, True, False)
+    z_top = float(np.max(slab.positions[:, 2])) + 1.9
+    co_frame = slab.copy() + Atoms(
+        "CO", positions=[[0.0, 0.0, z_top], [0.0, 0.0, z_top + 1.15]]
+    )
+    co_frame.info.clear()
+    co_frame.info["n_substrate"] = len(slab)
+    h2o = molecule("H2O")
+    h2o.translate([2.0, 2.0, z_top + 0.5])
+    coads = co_frame.copy() + h2o
+    coads.info["n_clean_substrate"] = len(slab)
+    coads.info["adsorbate_groups"] = json.dumps(
+        [
+            [len(slab), len(slab) + 1],
+            [len(slab) + 2, len(slab) + 3, len(slab) + 4],
+        ]
+    )
+    subs, confs = _reference_plan([coads], None)
+    assert len(next(iter(subs.values()))) == len(slab)
+    formulas = sorted(f for f, _ in confs)
+    assert formulas == ["CO", "H2O"]
+
+    in_xyz = tmp_path / "in.xyz"
+    write(str(in_xyz), [co_frame], format="extxyz")
+    distorted = co_frame.copy()
+    distorted.positions[-1, 2] += 1.5
+    distorted.info.clear()
+    distorted.info["frame"] = 0
+    seed_xyz = tmp_path / "seed.xyz"
+    write(str(seed_xyz), [distorted], format="extxyz")
+
+    settings = RelaxSettings(
+        calculator="emt", fmax=0.2, max_steps=1, fix_substrate=True
+    )
+    ref_no_seed = tmp_path / "out_noseed"
+    ref_seeded = tmp_path / "out_seeded"
+    run_relax([in_xyz], ref_no_seed, settings, engine="serial", reference=True)
+    run_relax(
+        [in_xyz],
+        ref_seeded,
+        settings,
+        engine="serial",
+        reference=True,
+        seed_from=seed_xyz,
+    )
+    r1 = json.loads((ref_no_seed / "references.json").read_text())
+    r2 = json.loads((ref_seeded / "references.json").read_text())
+    assert r1["adsorbate_min"] == pytest.approx(r2["adsorbate_min"], abs=1e-6)
+
+
+def test_relax_cli_respects_resume_false_and_mpi_no_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI honors resume: false; MPI non-root skips _iter_mpi on empty work."""
+    import adsorption.relax.relax as relax_mod
+    from adsorption.relax.cli import main as relax_cli_main
+
+    slab = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+    z_top = float(np.max(slab.positions[:, 2])) + 1.9
+    frame = slab.copy() + Atoms(
+        "CO", positions=[[0.0, 0.0, z_top], [0.0, 0.0, z_top + 1.15]]
+    )
+    frame.info.clear()
+    frame.info["n_substrate"] = len(slab)
+    in_xyz = tmp_path / "in.xyz"
+    write(str(in_xyz), [frame], format="extxyz")
+
+    cli_out = tmp_path / "cli_out"
+    cli_cfg = tmp_path / "relax.yaml"
+    cli_cfg.write_text(
+        f"inputs: [{in_xyz}]\nout: {cli_out}\ncalculator: emt\n"
+        "fmax: 0.2\nmax_steps: 1\nfix_substrate: true\nengine: serial\n"
+        "resume: false\n",
+        encoding="utf-8",
+    )
+    assert relax_cli_main(["run", "--config", str(cli_cfg)]) == 0
+    assert relax_cli_main(["run", "--config", str(cli_cfg)]) == 0
+    cli_summary = json.loads((cli_out / "relax_summary.json").read_text())
+    assert cli_summary["n_skipped"] == 0 and cli_summary["n_relaxed"] == 1
+
+    def _fail_iter_mpi(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("_iter_mpi must not be entered when no work")
+
+    monkeypatch.setattr(relax_mod, "_resolve_engine", lambda _e, _w: "mpi")
+    monkeypatch.setattr(relax_mod.aff_parallel, "is_mpi_driver", lambda: False)
+    monkeypatch.setattr(relax_mod, "_mpi_bcast_work_flag", lambda _f: False)
+    monkeypatch.setattr(relax_mod, "_iter_mpi", _fail_iter_mpi)
+    mpi_res = run_relax(
+        [in_xyz],
+        tmp_path / "mpi_empty",
+        RelaxSettings(calculator="emt", max_steps=1),
+        engine="mpi",
+        resume=True,
+    )
+    assert mpi_res["n_relaxed"] == 0

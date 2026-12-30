@@ -438,10 +438,11 @@ def _sample_indices(
 
 
 def _summary(values: Sequence[float]) -> dict[str, float]:
-    """Return the minimum, lower decile and median of a sample.
+    """Return the minimum, lower decile and median of a finite sample.
 
     Args:
-        values: Finite numbers.
+        values: Numeric values (non-finite entries such as ``inf`` are
+            ignored).
 
     Returns:
         dict[str, float]: The three order statistics, or ``{}`` when empty.
@@ -449,6 +450,9 @@ def _summary(values: Sequence[float]) -> dict[str, float]:
     if len(values) == 0:
         return {}
     array = np.asarray(values, dtype=float)
+    array = array[np.isfinite(array)]
+    if len(array) == 0:
+        return {}
     return {
         "min": float(array.min()),
         "q10": float(np.quantile(array, 0.10)),
@@ -519,8 +523,30 @@ def budget_report(
         reasons[reason] = reasons.get(reason, 0) + 1
         if slack is not None:
             rejected_slack.append(slack)
-        if int(meta["k"]) <= max(1, int(meta["n_d"]) // 3):
-            low_end += 1
+        if "k" in meta and "n_d" in meta:
+            if int(meta["k"]) <= max(1, int(meta["n_d"]) // 3):
+                low_end += 1
+        elif "distance" in meta:
+            d_val = float(meta["distance"])
+            d_lo = meta.get("d_lo")
+            d_hi = meta.get("d_hi")
+            if d_lo is not None and d_hi is not None:
+                span_lo = float(d_lo)
+                span_hi = float(d_hi)
+            else:
+                comps = getattr(generator, "_components", None)
+                if not comps:
+                    continue
+                idx_s = max(
+                    0, min(int(meta.get("site", 0)), len(comps) - 1)
+                )
+                dists = comps[idx_s].adsorbate.distances
+                span_lo = float(np.min(dists))
+                span_hi = float(np.max(dists))
+            if span_hi > span_lo and d_val <= span_lo + (
+                span_hi - span_lo
+            ) / 3.0:
+                low_end += 1
     examined = len(indices)
     return {
         "n_candidates": total,
@@ -601,24 +627,34 @@ def dedup_report(
     }
 
 
-def _triple(generator: Any, index: int) -> tuple[int, int, int, int]:
-    """Return ``(index, i, j, k)`` of one candidate.
+def _triple(generator: Any, index: int) -> tuple[int, ...]:
+    """Return the index identity tuple of one candidate.
+
+    Includes ``(site, conformer)`` so multi-site or multi-conformer campaigns
+    distinguish identical local coordinates across components, and supports
+    both product ``(i, j, k)`` and random ``(draw,)`` protocols.
 
     Args:
         generator: The candidate generator.
         index: One-based candidate index.
 
     Returns:
-        tuple[int, int, int, int]: The four integers.
+        tuple[int, ...]: The identifying tuple.
     """
     trial = generator.trial(index)
     meta = trial.meta
-    return (
-        int(trial.index),
-        int(meta["i"]),
-        int(meta["j"]),
-        int(meta["k"]),
-    )
+    site = int(meta.get("site", 0))
+    conformer = int(meta.get("conformer", 0))
+    if "i" in meta and "j" in meta and "k" in meta:
+        return (
+            int(trial.index),
+            site,
+            conformer,
+            int(meta["i"]),
+            int(meta["j"]),
+            int(meta["k"]),
+        )
+    return (int(trial.index), site, conformer, int(meta.get("draw", 0)))
 
 
 def index_report(
@@ -648,7 +684,20 @@ def index_report(
         if int(trial.index) != int(index):
             mismatched += 1
         meta = trial.meta
-        distinct.add((int(meta["i"]), int(meta["j"]), int(meta["k"])))
+        site = int(meta.get("site", 0))
+        conformer = int(meta.get("conformer", 0))
+        if "i" in meta and "j" in meta and "k" in meta:
+            distinct.add(
+                (
+                    site,
+                    conformer,
+                    int(meta["i"]),
+                    int(meta["j"]),
+                    int(meta["k"]),
+                )
+            )
+        else:
+            distinct.add((site, conformer, int(meta.get("draw", 0))))
     span = min(total, max(2, int(window)))
     middle = max(1, span // 2)
     whole = [_triple(generator, index) for index in range(1, span + 1)]

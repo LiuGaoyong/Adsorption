@@ -41,8 +41,9 @@ class BoltzmannEnsembleResult:
         free_energy_shift: ``f_conf - e_min`` in eV (``<= 0``).
         e_avg: Ensemble-averaged energy ``sum_i p_i E_i`` in eV.
         s_conf: Conformational entropy ``(e_avg - f_conf) / T`` in eV/K.
-        n_eff: Effective number of populated states
-            ``exp(-sum_i p_i ln p_i)``.
+        n_eff: Effective number of populated microstates
+            ``exp(S_conf / k_B)`` including basin orbit multiplicities
+            ``g_i`` (see ``n_eff_basins`` for the basin-level Shannon count).
         weights_unique: Degeneracy-removed (``g_i = 1``) Boltzmann weights.
         f_conf_unique: Degeneracy-removed lower-bound conformational free
             energy in eV.
@@ -65,6 +66,13 @@ class BoltzmannEnsembleResult:
     s_conf_unique: float
     n_eff_unique: float
 
+    @property
+    def n_eff_basins(self) -> float:
+        """Return effective number of distinct basins ``exp(-sum p ln p)``."""
+        pos = self.weights > 0.0
+        shannon = -float(np.sum(self.weights[pos] * np.log(self.weights[pos])))
+        return float(np.exp(shannon))
+
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable summary mapping."""
         return {
@@ -76,6 +84,7 @@ class BoltzmannEnsembleResult:
             "e_avg": float(self.e_avg),
             "s_conf": float(self.s_conf),
             "n_eff": float(self.n_eff),
+            "n_eff_basins": float(self.n_eff_basins),
             "f_conf_unique": float(self.f_conf_unique),
             "s_conf_unique": float(self.s_conf_unique),
             "n_eff_unique": float(self.n_eff_unique),
@@ -91,22 +100,23 @@ def _boltzmann_stats(
     weights_g: np.ndarray,
     temperature: float,
 ) -> tuple[np.ndarray, float, float, float, float]:
-    """Return ``(probs, f_conf, e_avg, s_conf, n_eff)``."""
+    """Return ``(probs, f_conf, e_avg, s_conf, n_eff)`` with ``exp(S/kB)``."""
     e0 = float(np.min(energies))
+    d_e = energies - e0
     kbt = float(kB) * float(temperature)
-    shifted = -(energies - e0) / kbt
+    shifted = -d_e / kbt
     log_terms = np.log(weights_g) + shifted
     max_lt = float(np.max(log_terms))
     exp_terms = np.exp(log_terms - max_lt)
     z_scaled = float(np.sum(exp_terms))
     log_z = max_lt + float(np.log(z_scaled))
     probs = exp_terms / z_scaled
-    f_conf = e0 - kbt * log_z
-    e_avg = float(np.sum(probs * energies))
-    s_conf = (e_avg - f_conf) / float(temperature)
-    pos = probs > 0.0
-    shannon = -float(np.sum(probs[pos] * np.log(probs[pos])))
-    n_eff = float(np.exp(shannon))
+    f_conf_rel = -kbt * log_z
+    e_avg_rel = float(np.sum(probs * d_e))
+    f_conf = e0 + f_conf_rel
+    e_avg = e0 + e_avg_rel
+    s_conf = max(0.0, (e_avg_rel - f_conf_rel) / float(temperature))
+    n_eff = float(np.exp(s_conf / float(kB)))
     return probs, f_conf, e_avg, s_conf, n_eff
 
 

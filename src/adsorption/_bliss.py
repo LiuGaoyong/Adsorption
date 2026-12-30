@@ -378,6 +378,7 @@ def _build_local_key_kwargs(
     detect_reconstruction: bool,
     reconstruction_disp_threshold: float | None,
     substrate_bonds: Literal["reference", "actual"],
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     pair_overrides: Mapping[tuple[int, int], float] | None,
     method: Literal["bliss", "nauty", "wl"],
     parse_bonds: Mapping[str, Any],
@@ -402,6 +403,7 @@ def _build_local_key_kwargs(
         ),
         ("detect_reconstruction", bool(detect_reconstruction), False),
         ("substrate_bonds", substrate_bonds, "reference"),
+        ("substrate_topology", substrate_topology, "none"),
     ]
     if reconstruction_disp_threshold is not None:
         optional_421.append(
@@ -416,7 +418,7 @@ def _build_local_key_kwargs(
             kwargs[name] = value
         elif value != default:
             raise NotImplementedError(
-                f"Option {name}={value!r} requires graphatoms>=4.2.1."
+                f"Option {name}={value!r} requires graphatoms>=4.2.0."
             )
     return kwargs
 
@@ -433,6 +435,7 @@ def call_local_adsorption_key(
     detect_reconstruction: bool = False,
     reconstruction_disp_threshold: float = 0.5,
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     parse_bonds: Mapping[str, Any],
@@ -456,6 +459,7 @@ def call_local_adsorption_key(
         detect_reconstruction=detect_reconstruction,
         reconstruction_disp_threshold=reconstruction_disp_threshold,
         substrate_bonds=substrate_bonds,
+        substrate_topology=substrate_topology,
         pair_overrides=pair_overrides,
         method=method,
         parse_bonds=parse_bonds,
@@ -473,7 +477,9 @@ def call_local_adsorption_keys(
     hbond_min_angle: float | None = None,
     distinguish_inter_adsorbate_hbond: bool = False,
     detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     parse_bonds: Mapping[str, Any],
@@ -495,8 +501,9 @@ def call_local_adsorption_keys(
         hbond_min_angle=hbond_min_angle,
         distinguish_inter_adsorbate_hbond=distinguish_inter_adsorbate_hbond,
         detect_reconstruction=detect_reconstruction,
-        reconstruction_disp_threshold=None,
+        reconstruction_disp_threshold=reconstruction_disp_threshold,
         substrate_bonds=substrate_bonds,
+        substrate_topology=substrate_topology,
         pair_overrides=pair_overrides,
         method=method,
         parse_bonds=parse_bonds,

@@ -3,7 +3,51 @@
 All notable releases of `adsorption` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/adsorption/#history).
 
-## [0.4.0] - Unreleased
+## [0.4.1] - Unreleased
+
+### Fixed
+
+- **Co-adsorbate `adsorbate_groups` extxyz round-trip & resume safety**:
+  - Serialized `atoms.info["adsorbate_groups"]` as compact JSON strings in `storage.py`, `coadsorption.py`, and `_relax_frame`, and normalized reads through shared `encode_adsorbate_groups` / `coerce_adsorbate_groups` helpers (fixing `ValueError: inhomogeneous shape` on ragged groups such as `CO + H2O` and ambiguous NumPy truth-value failures in `lj_prerelax`).
+  - Restricted `_read_extxyz_recoverable` salvage strictly to torn trailing frames (raising `ValueError` on corrupt mid-file frames), and healed missing trailing newlines in `_done_frames`.
+  - Kept a single `MPIWorkerPoolSession` open across all stages of `SequentialAdsorptionRunner.run()` so non-root MPI ranks return cleanly with `stages=()`.
+  - Fixed `recall.py` to prefer `n_clean_substrate` when valid, and updated `_reference_plan` (`--reference`) to split multi-group co-adsorbates into separate single-molecule reference relaxations.
+  - Marked `lj_prerelax` unconverged (`lj_converged=False`) when `lj_energy` is non-finite (e.g. exact `r == 0` overlap).
+  - Lazily MIC-unwrapped legacy `FixRigidBody` references created without `cell`/`pbc`.
+- **Periodic geometry, small-cell screening & site detection**:
+  - Added small-cell self-image clash detection and explicit `blocked` rejection in `GeometryFilter` (single-trial and batched `evaluate_positions_batch(..., blocked=...)`), backed by cached adsorbate floor matrices, bucketed non-zero lattice shifts, and thread-safe read-only `_PROCESS_IMAGE_CACHE`.
+  - Updated `is_periodic` to treat 2D/1D cells with zero non-periodic vacuum vectors as periodic along their full-rank periodic axes.
+  - Added unified `O(m^2)` `unwrap_mst(..., contiguous_tol=...)` in `adsorption.geometry.mic`, replacing six duplicate implementations across `geometry`, `strain`, `rigid`, `mc_bridge`, `relax`, and `criteria`.
+  - Replaced private `graphatoms.system._sites._collect_site_tuples` calls in `site_sources._all_cores` with public `System.get_site_core(..., active=outer, reduce_method="wl", return_orbits=True)`.
+  - Preserved distinct `fcc` and `hcp` hollows on `2x2` close-packed slabs in `AutoSites`, `PymatgenSites`, and `AcatSites`; switched `_environment_key` to a gap-midpoint sphere cutoff; and extended `SiteGeometry.normal` to handle `pbc=TTT` coplanar monolayers.
+  - Fixed `adaptive_contact(..., ceiling_mask=None, return_ceiling=True)` to match the standard upper-root `d*`, and raised `ValueError` when `ceiling_mask` is supplied without `return_ceiling=True`.
+  - Fixed `AdsorptionPoseProposal` upper-tail truncated-normal precision when `a > 0`, and emitted `DeprecationWarning` for unused `n_azimuth` / `max_poses_per_site` arguments.
+  - Fixed `s2` reference-axis selection in `build_orientation` to pick the unique inertia axis for linear (`evecs[0]`) and oblate (`evecs[2]`) molecules with deterministic sign canonicalization.
+
+### Changed
+
+- **Ensemble, ladder, packaging & co-adsorption semantics**:
+  - Aligned `LADDER_RUNGS` (`L1`–`L5`) in `adsorption.generate.ladder` to exact convex-hull equal-covering-radius pairs `(7, 71, 58.6°)` through `(100, 3200, 15.6°)`, while keeping `coverage_radius_to_grid` for arbitrary custom target angles.
+  - Exposed package-level `adsorption.__version__` lazily via `importlib.metadata.version("adsorption")` and added the root `LICENSE` (GNU GPL v3, matching `GPL-3.0-or-later`).
+  - Updated `BoltzmannEnsembleResult` documentation to match `n_eff = exp(S_conf / k_B)` (effective microstate count including orbit multiplicities `g_i`) and `n_eff_basins = exp(-sum p ln p)`.
+  - Added `pre_relax_dedup: bool = True` to `SequentialAdsorptionRunner` to optionally toggle stage `>= 2` pre-relaxation `BasinDeduplicator(method="local_bliss")`.
+  - Documented ascending `+slack` beam truncation in `SequentialAdsorptionRunner` (preferring valid surface-contact placements over detached poses).
+  - Subtracted rigid substrate drift in `_exact_orbit_multiplicity` and warned (returning `1`) instead of silently snapping non-dividing stabilizer counts.
+  - Updated `AutoSites` `policy` to include `"version": 2` (reflecting summed orbit multiplicities and separated `2x2` hollows).
+  - Documented that `label_structure` evaluates bond changes across the union of co-adsorbates (so inter-adsorbate coupling such as `*O + *O -> O2` is labeled `"dissociated"`).
+  - Bumped `adsorption` to `0.4.1`; aligned `AGENTS.md` and `_bliss.py` error messages to `arrayff>=0.4.1` and `graphatoms>=4.2.0`.
+- **Rotamer & runner config defaults**:
+  - Unified `include_polar_xh=True` as the default across `rdutils.rotatable_bonds`, `rdutils.rdkit_graph`, `RotamerEnsemble`, and `runner/build.py`.
+  - Aligned `runner/build.py` default `dihedrals="auto"` and exposed `filter_clashes`, `clash_scale`, `include_polar_xh`, and `preserve_chirality` in `runner/config.py`, `runner/build.py`, and `runner/run.yaml`.
+- **Internal quality & parallel dedup**:
+  - Added public `BasinDeduplicator.deferred()` (used by `runner/engines.py` for serial-parity tail deduplication) and validated `substrate_topology` values.
+  - Removed unreachable `else` branch in `AdsorbateStrainFilter._evaluate`, guarded private `_components` access in `analysis/light.py`, and added explicit `n_clean_substrate` parameter to `build_site`.
+  - Added `SiteSelection.apply_entries` for external site sources.
+  - Split `test_scientific_geometry_mc_and_runner.py` into focused module/behavior test files with parity checks.
+
+## [0.4.0] - 2026-12-26
+
+- **PyPI**: <https://pypi.org/project/adsorption/0.4.0/>
 
 ### Breaking changes
 

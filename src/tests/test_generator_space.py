@@ -272,3 +272,92 @@ def test_deduplicate_rigids_is_a_no_op_for_distinct_structures() -> None:
     positions = [order[rigid.label] for rigid in unique]
     assert positions == sorted(positions)
     assert positions[0] == 0
+
+
+def test_rotamer_polar_xh_default_and_runner_config_keys() -> None:
+    """include_polar_xh defaults to True across rdutils, Rotamer, runner."""
+    pytest.importorskip("rdkit")
+    from ase.build import molecule
+
+    from adsorption.runner import build_generator
+    from adsorption.utils.rdutils import mol_from_atoms, rotatable_bonds
+
+    ethanol = molecule("CH3CH2OH")
+    mol = mol_from_atoms(ethanol)
+    assert len(rotatable_bonds(mol, include_polar_xh=False)) == 0
+    assert len(rotatable_bonds(mol)) == 1
+    eth_rotamers = RotamerEnsemble(ethanol).resolve()
+    assert eth_rotamers[0].provenance["n_rotors"] == 1
+    assert len(eth_rotamers) >= 2
+
+    base = {
+        "substrate": {
+            "_target_": "ase.build.fcc111",
+            "symbol": "Cu",
+            "size": [2, 2, 2],
+            "vacuum": 8.0,
+        },
+        "sites": [[0]],
+        "protocol": {"n_oa": 1, "n_rot": 1, "n_d": 1},
+    }
+    _, info_auto = build_generator(
+        {**base, "adsorbate": {"smiles": "CO", "conformers": "auto"}}
+    )
+    assert info_auto["n_rotatable_bonds"] == 1
+    _, info_rot = build_generator(
+        {
+            **base,
+            "adsorbate": {
+                "smiles": "CO",
+                "conformers": "rotamers",
+                "preserve_chirality": False,
+                "include_polar_xh": True,
+                "clash_scale": 0.65,
+            },
+        }
+    )
+    assert info_rot["n_conformers"] == 3
+
+
+def test_rotamer_preserve_chirality_flag() -> None:
+    """Mirror-image furfural rotamers collapse unless preserve_chirality=True."""
+    pytest.importorskip("rdkit")
+    fur_achiral = RotamerEnsemble(
+        "O=Cc1ccco1",
+        dihedrals=[[60.0, 300.0]],
+        deduplicate=True,
+        preserve_chirality=False,
+    ).resolve()
+    fur_chiral = RotamerEnsemble(
+        "O=Cc1ccco1",
+        dihedrals=[[60.0, 300.0]],
+        deduplicate=True,
+        preserve_chirality=True,
+    ).resolve()
+    assert len(fur_achiral) == 1
+    assert len(fur_chiral) == 2
+
+
+def test_intramolecular_clash_ignores_12_and_13_neighbors() -> None:
+    """Vectorized has_intramolecular_clash detects 1-4+ clashes only."""
+    pytest.importorskip("rdkit")
+    from ase import Atoms
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    from adsorption.utils.rdutils import has_intramolecular_clash
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("CCCC"))
+    AllChem.EmbedMolecule(mol, randomSeed=7)
+    conf = mol.GetConformer()
+    butane = Atoms(
+        numbers=[a.GetAtomicNum() for a in mol.GetAtoms()],
+        positions=[
+            list(conf.GetAtomPosition(i)) for i in range(mol.GetNumAtoms())
+        ],
+    )
+    assert has_intramolecular_clash(butane, mol, scale=0.65) is False
+    assert has_intramolecular_clash(butane, mol, scale=0.0) is False
+    clashed = butane.copy()
+    clashed.positions[3] = clashed.positions[0] + np.array([0.2, 0.0, 0.0])
+    assert has_intramolecular_clash(clashed, mol, scale=0.65) is True

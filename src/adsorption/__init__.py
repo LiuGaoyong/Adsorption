@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    __version__: str
     from adsorption.analysis.basins import classify_motifs_and_basins
     from adsorption.analysis.ensemble import (
         BoltzmannEnsembleResult,
@@ -76,6 +77,7 @@ if TYPE_CHECKING:
     from adsorption.system import GeometricTolerance, GeometricToleranceMixin
 
 __all__ = [
+    "__version__",
     "AdsorbateSource",
     "AdsorbateStrainFilter",
     "AdsorptionConfigurationFilterABC",
@@ -248,6 +250,15 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 
 def __getattr__(name: str) -> Any:
     """Import exported symbols lazily so workers avoid heavy imports."""
+    if name == "__version__":
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            value = version("adsorption")
+        except PackageNotFoundError:
+            value = "0.0.0"
+        globals()[name] = value
+        return value
     target = _EXPORTS.get(name)
     if target is None:
         raise AttributeError(f"module 'adsorption' has no attribute {name!r}")

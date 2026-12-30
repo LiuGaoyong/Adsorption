@@ -27,6 +27,8 @@ import numpy as np
 from ase import Atoms
 from ase.constraints import FixConstraint
 
+from adsorption.geometry.mic import is_periodic, unwrap_mst
+
 __all__ = ["FixRigidBody"]
 
 
@@ -42,12 +44,18 @@ class FixRigidBody(FixConstraint):
         self,
         indices: Sequence[int] | np.ndarray,
         reference: np.ndarray,
+        *,
+        cell: np.ndarray | None = None,
+        pbc: Sequence[bool] | np.ndarray | None = None,
     ) -> None:
         """Store the atoms of the body and its reference shape.
 
         Args:
             indices: Indices of the atoms of the body.
             reference: Positions that define the shape, one row per index.
+            cell: Optional ``(3, 3)`` periodic cell used to MIC-unwrap
+                ``reference`` when it straddles a periodic boundary.
+            pbc: Optional ``(3,)`` periodic-axis mask paired with ``cell``.
 
         Raises:
             ValueError: If the group is empty or the shapes do not match.
@@ -60,7 +68,31 @@ class FixRigidBody(FixConstraint):
             raise ValueError(
                 f"reference must be ({self.index.size}, 3), got {shape.shape}."
             )
+        self._ref_unwrapped = False
+        if cell is not None and self.index.size > 1:
+            cell_arr = np.asarray(cell, dtype=float)
+            pbc_arr = (
+                np.ones(3, dtype=bool)
+                if pbc is None
+                else np.asarray(pbc, dtype=bool)
+            )
+            if is_periodic(cell_arr, pbc_arr):
+                shape = unwrap_mst(shape, cell_arr, pbc_arr)
+                self._ref_unwrapped = True
         self.reference = shape - shape.mean(axis=0)
+
+    def _ensure_reference_unwrapped(
+        self, cell: np.ndarray, pbc: np.ndarray
+    ) -> None:
+        """Lazily MIC-unwrap a legacy reference created without ``cell``."""
+        if (
+            not getattr(self, "_ref_unwrapped", True)
+            and self.index.size > 1
+            and is_periodic(cell, pbc)
+        ):
+            shape = unwrap_mst(self.reference, cell, pbc)
+            self.reference = shape - shape.mean(axis=0)
+            self._ref_unwrapped = True
 
     def get_removed_dof(self, atoms: Atoms) -> int:
         """Return the number of degrees of freedom the constraint removes."""
@@ -72,17 +104,31 @@ class FixRigidBody(FixConstraint):
     def adjust_positions(self, atoms: Atoms, new: np.ndarray) -> None:
         """Replace the proposed positions by their closest rigid image.
 
+        MIC-unwraps periodic-boundary-straddling coordinates before computing
+        the centroid and Kabsch superposition, then restores the exact integer
+        lattice shifts so optimizer displacement histories stay continuous.
+
         Args:
-            atoms: The structure being optimised (unused).
+            atoms: The structure being optimised.
             new: Proposed positions, modified in place.
         """
-        proposed = new[self.index]
-        centroid = proposed.mean(axis=0)
-        covariance = self.reference.T @ (proposed - centroid)
+        proposed = np.asarray(new[self.index], dtype=float)
+        cell = np.asarray(atoms.cell.array, dtype=float)
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if self.index.size > 1 and is_periodic(cell, pbc):
+            self._ensure_reference_unwrapped(cell, pbc)
+            unwrapped = unwrap_mst(proposed, cell, pbc)
+            shifts = unwrapped - proposed
+        else:
+            unwrapped = proposed
+            shifts = None
+        centroid = unwrapped.mean(axis=0)
+        covariance = self.reference.T @ (unwrapped - centroid)
         u, _, vt = np.linalg.svd(covariance)
         sign = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
         rotation = vt.T @ np.diag([1.0, 1.0, sign]) @ u.T
-        new[self.index] = self.reference @ rotation.T + centroid
+        fitted = self.reference @ rotation.T + centroid
+        new[self.index] = fitted if shifts is None else fitted - shifts
 
     def adjust_forces(self, atoms: Atoms, forces: np.ndarray) -> None:
         """Project the forces of the body onto the rigid motions.
@@ -92,6 +138,11 @@ class FixRigidBody(FixConstraint):
             forces: Forces, modified in place.
         """
         positions = np.asarray(atoms.positions[self.index], dtype=float)
+        cell = np.asarray(atoms.cell.array, dtype=float)
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if self.index.size > 1 and is_periodic(cell, pbc):
+            self._ensure_reference_unwrapped(cell, pbc)
+            positions = unwrap_mst(positions, cell, pbc)
         arm = positions - positions.mean(axis=0)
         group = forces[self.index]
         net = group.mean(axis=0)

@@ -107,9 +107,7 @@ class _DrawStream:
             skip -= step
 
     def _fill_block(self, block_id: int) -> None:
-        if self.directions_rng is None:
-            self._skip_blocks(0)
-        elif block_id != self.block_id + 1:
+        if self.directions_rng is None or block_id != self.block_id + 1:
             self._skip_blocks(block_id)
         assert self.directions_rng is not None
         assert self.distances_rng is not None
@@ -304,16 +302,17 @@ class RandomConfigurationGenerator(AdsorptionConfigurationGenerator):
         body = apply_quaternion(quaternion, relative)
         adaptive: dict[str, Any] = {}
         if bound.adaptive:
-            lows, high, blocked = self._adaptive_ends(
+            lows, highs, blocked = self._adaptive_ends(
                 position, direction[None, :], body
             )
             low = float(lows[0])
+            high = float(highs[0])
             # In adaptive mode ``_draw_row`` returns the [0, 1) fraction.
             distance = low + max(high - low, 0.0) * float(distance)
             adaptive = {
                 "d_mode": "adaptive",
                 "d_lo": low,
-                "d_hi": float(high),
+                "d_hi": high,
                 "blocked": bool(blocked[0]),
             }
         target = np.asarray(component.site.center, dtype=float) + (

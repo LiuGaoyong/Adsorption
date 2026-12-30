@@ -27,6 +27,7 @@ import numpy as np
 from arrayff.neighbors import neighbor_list
 from ase import Atoms
 
+from adsorption._json import coerce_adsorbate_groups
 from adsorption.base._fastkey import sorted_payload, supports
 
 __all__ = [
@@ -232,9 +233,9 @@ class Trial:
         For a co-adsorption trial returns the pre-adsorbed groups followed by
         the newly placed adsorbate group.
         """
-        raw = self.meta.get("adsorbate_groups")
-        if raw is not None:
-            return tuple(tuple(int(i) for i in grp) for grp in raw)
+        parsed = coerce_adsorbate_groups(self.meta.get("adsorbate_groups"))
+        if parsed is not None:
+            return parsed
         n_sub = self.natoms_substrate
         n_clean = self.n_clean_substrate
         new_grp = tuple(range(n_sub, len(self.atoms)))

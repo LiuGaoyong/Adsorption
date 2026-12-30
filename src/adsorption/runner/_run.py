@@ -333,6 +333,8 @@ def run_config(
             )
         results = [mpi_result]
     else:
+        eff_n_jobs = 1 if current_engine == "serial" else n_jobs
+        eff_workers = 1 if current_engine == "serial" else workers
         results = _run_chunks(
             generator,
             filters,
@@ -342,9 +344,9 @@ def run_config(
             first=first,
             last=last,
             output_dir=output_dir,
-            n_jobs=n_jobs,
+            n_jobs=eff_n_jobs,
             backend=backend,
-            workers=workers,
+            workers=eff_workers,
             chunk_factor=chunk_factor,
             threads_per_worker=threads_per_worker,
             verbose=verbose,

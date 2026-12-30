@@ -286,7 +286,7 @@ class AdsorptionConfigurationPipeline:
                     dist_arr,
                     d_lo_arr,
                     blocked_arr,
-                    d_hi_val,
+                    d_hi_arr,
                 ) = gen._batch_coordinates(position, chunk_lo, chunk_hi)
                 try:
                     verdicts = lead.evaluate_positions_batch(
@@ -296,6 +296,7 @@ class AdsorptionConfigurationPipeline:
                         pbc,
                         ads_pos_batch,
                         ads_nums,
+                        blocked=blocked_arr if is_adaptive else None,
                     )
                 except Exception:  # noqa: BLE001 - preserve exact per-trial errors
                     for local in range(chunk_lo, chunk_hi + 1):
@@ -312,11 +313,11 @@ class AdsorptionConfigurationPipeline:
                         if is_adaptive:
                             assert d_lo_arr is not None
                             assert blocked_arr is not None
-                            assert d_hi_val is not None
+                            assert d_hi_arr is not None
                             adaptive_meta = {
                                 "d_mode": "adaptive",
                                 "d_lo": float(d_lo_arr[idx_loc]),
-                                "d_hi": float(d_hi_val),
+                                "d_hi": float(d_hi_arr[idx_loc]),
                                 "blocked": bool(blocked_arr[idx_loc]),
                             }
                         trial = gen._build_from_positions(
@@ -341,11 +342,11 @@ class AdsorptionConfigurationPipeline:
                     if is_adaptive:
                         assert d_lo_arr is not None
                         assert blocked_arr is not None
-                        assert d_hi_val is not None
+                        assert d_hi_arr is not None
                         adaptive_meta = {
                             "d_mode": "adaptive",
                             "d_lo": float(d_lo_arr[idx_loc]),
-                            "d_hi": float(d_hi_val),
+                            "d_hi": float(d_hi_arr[idx_loc]),
                             "blocked": bool(blocked_arr[idx_loc]),
                         }
                     trial = gen._build_from_positions(

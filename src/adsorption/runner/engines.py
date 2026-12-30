@@ -15,6 +15,7 @@ live in :mod:`adsorption._engines`.
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import logging
@@ -43,7 +44,10 @@ from adsorption.base.pipeline import (
     Record,
     evaluate_trial,
 )
-from adsorption.dedup import BASIN_FINGERPRINT_META_KEY
+from adsorption.dedup import (
+    BASIN_FINGERPRINT_META_KEY,
+    BasinDeduplicator,
+)
 from adsorption.runner.dedup_global import _GlobalDedup
 from adsorption.runner.storage import (
     _accepted_atoms,
@@ -57,6 +61,23 @@ from adsorption.runner.storage import (
 # The logger keeps the name of the original module, so log filters and
 # handlers configured for ``adsorption.runner._run`` keep working.
 _LOG = logging.getLogger("adsorption.runner._run")
+
+def _parallel_worker_filters(
+    filters: Sequence[FilterStage],
+) -> tuple[FilterStage, ...]:
+    """Return worker-side filters deferring chain-tail BasinDeduplicator.
+
+    When a :class:`BasinDeduplicator` sits at the tail of the filter chain
+    (no downstream relaxation or expensive stage follows it), worker-local
+    basin pruning can create order-dependent divergence across chunk
+    boundaries relative to serial execution. Deferring deduplication of the
+    tail stage to the single-writer driver guarantees exact serial parity.
+    """
+    out = list(filters)
+    if out and isinstance(out[-1], BasinDeduplicator):
+        out[-1] = out[-1].deferred()
+    return tuple(out)
+
 
 _SHM_SUBSTRATE_THRESHOLD = 32
 """Minimum substrate atom count before attaching POSIX SharedArrayBundle."""
@@ -436,6 +457,26 @@ class _FilterWorkerFactory:
         self._generator = generator
         self._substrate_shm_ref = substrate_shm_ref
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Strip large substrate coordinate/number arrays when using SHM."""
+        state = dict(self.__dict__)
+        if (
+            self._substrate_shm_ref is not None
+            and self._generator is not None
+        ):
+            sub = getattr(self._generator, "substrate", None)
+            if isinstance(sub, Atoms):
+                gen_stub = copy.copy(self._generator)
+                sub_stub = Atoms.__new__(Atoms)
+                sub_stub.__dict__ = dict(sub.__dict__)
+                stripped = dict(sub.arrays)
+                stripped["positions"] = np.empty((0, 3), dtype=np.float64)
+                stripped["numbers"] = np.empty(0, dtype=np.int64)
+                sub_stub.arrays = stripped
+                gen_stub.substrate = sub_stub
+                state["_generator"] = gen_stub
+        return state
+
     def __call__(self, slot: int) -> _FilterActor:
         """Instantiate one persistent worker for ``slot``."""
         del slot
@@ -446,8 +487,14 @@ class _FilterWorkerFactory:
             )
             sub = getattr(gen, "substrate", None)
             if isinstance(sub, Atoms):
-                sub.arrays["positions"] = resolved["positions"]
-                sub.arrays["numbers"] = resolved["numbers"]
+                gen = copy.copy(gen)
+                sub_view = Atoms.__new__(Atoms)
+                sub_view.__dict__ = dict(sub.__dict__)
+                arrays = dict(sub.arrays)
+                arrays["positions"] = resolved["positions"]
+                arrays["numbers"] = resolved["numbers"]
+                sub_view.arrays = arrays
+                gen.substrate = sub_view
         return _FilterActor(
             self._filters,
             threads=self._threads,
@@ -567,6 +614,7 @@ def _run_worker_pool(
             pool_kw["shutdown_mpi_on_exit"] = True
 
     req_size = None if (engine == "dask-mpi" and workers <= 1) else workers
+    worker_filters = _parallel_worker_filters(filters)
     sub = getattr(generator, "substrate", None)
     use_shm = (
         engine == "multiprocessing"
@@ -584,7 +632,7 @@ def _run_worker_pool(
             }
         ) as shm_bundle:
             factory = _FilterWorkerFactory(
-                filters,
+                worker_filters,
                 cpus,
                 generator,
                 substrate_shm_ref=shm_bundle.ref,
@@ -607,7 +655,7 @@ def _run_worker_pool(
                     chunk_factor=chunk_factor,
                 )
 
-    factory = _FilterWorkerFactory(filters, cpus, generator)
+    factory = _FilterWorkerFactory(worker_filters, cpus, generator)
     with aff_parallel.get_worker_pool(
         factory,
         backend=engine,
@@ -680,7 +728,9 @@ def _run_mpi(
 ) -> tuple[dict[str, Any], int]:
     """Evaluate a candidate interval via ``MPIWorkerPoolSession``."""
     cpus = max(1, int(threads_per_worker))
-    factory = _FilterWorkerFactory(filters, cpus, generator)
+    factory = _FilterWorkerFactory(
+        _parallel_worker_filters(filters), cpus, generator
+    )
     with aff_parallel.MPIWorkerPoolSession(
         factory,
         size=workers if workers > 1 else None,
@@ -774,7 +824,7 @@ def _run_chunks(
     worker_fn = functools.partial(
         _eval_range_task,
         generator=generator,
-        filters=filters,
+        filters=_parallel_worker_filters(filters),
         storage=storage,
         keep_accepted=keep_accepted,
     )

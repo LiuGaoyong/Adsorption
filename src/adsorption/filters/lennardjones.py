@@ -32,6 +32,7 @@ from adsorption.geometry.mic import (
     PeriodicImageTree,
     is_periodic,
     lattice_shifts,
+    unwrap_mst,
     wrap_positions_periodic,
 )
 
@@ -93,7 +94,11 @@ def _lj_inside(
 ) -> tuple[float, np.ndarray | None, np.ndarray]:
     """Evaluate shifted OpenKIM LJ energy and ``dV/dr/r`` on ``r < cutoff``."""
     cutoff = _CUT_MAT[z_i, z_j]
-    inside = (r > 0.0) & (r < cutoff)
+    if np.any(r <= 1e-12):
+        empty = np.zeros(r.shape, dtype=bool)
+        empty_f = np.empty(0, dtype=float) if need_forces else None
+        return float("inf"), empty_f, empty
+    inside = r < cutoff
     if not np.any(inside):
         return 0.0, None, inside
     r_in = r[inside]
@@ -372,6 +377,12 @@ class RigidSubstrateLJ:
                     + shifts[:, None, None, :]
                 )
                 r_aa = np.linalg.norm(delta_aa, axis=-1)
+                # Exclude trivial self-pairs (zero lattice shift, i == j) so
+                # r <= 0.0 strictly indicates a physical atomic overlap.
+                zero_shift = np.all(shifts == 0.0, axis=1)
+                if np.any(zero_shift):
+                    diag = np.arange(m)
+                    r_aa[zero_shift, diag[:, None], diag[:, None]] = np.inf
                 zi = np.broadcast_to(ads_num[None, :, None], r_aa.shape)
                 zj = np.broadcast_to(ads_num[None, None, :], r_aa.shape)
                 e_sum, coeff_in, inside = _lj_inside(
@@ -619,9 +630,18 @@ class LennardJonesEnergyFilter(OptimizedEnergyFilter):
         atoms = self._starting_structure(trial)
         n_substrate = trial.natoms_substrate
         block = self._lj.block_for(atoms, n_substrate)
+        raw_ads_pos = np.asarray(
+            atoms.positions[n_substrate:], dtype=float
+        ).copy()
+        if len(raw_ads_pos) > 1:
+            raw_ads_pos = unwrap_mst(
+                raw_ads_pos,
+                np.asarray(atoms.cell.array, dtype=float),
+                np.asarray(atoms.pbc, dtype=bool),
+            )
         ads = Atoms(
             numbers=atoms.numbers[n_substrate:],
-            positions=atoms.positions[n_substrate:].copy(),
+            positions=raw_ads_pos,
         )
         if self.fix_adsorbate_bonds and trial.natoms_adsorbate > 1:
             body = np.arange(len(ads))

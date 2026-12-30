@@ -168,3 +168,53 @@ def test_runner_selects_the_generator_by_kind(tmp_path) -> None:
     config["protocol"]["kind"] = "sobol"
     with pytest.raises(ValueError):
         run_config(config, output=tmp_path / "bad")
+
+
+def test_random_generator_block_skip_and_chunk_parity() -> None:
+    """RandomConfigurationGenerator matches serial draws across >256 blocks."""
+    from ase import Atoms
+    from ase.build import fcc111
+
+    slab = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+    slab.pbc = (True, True, False)
+    co = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]])
+    gen_full = RandomConfigurationGenerator(
+        slab, [len(slab) - 1], co, n_oa=20, n_rot=15, n_d=2, seed=7
+    )
+    assert gen_full.n_candidates == 600
+    full_pos = [t.atoms.positions for t in gen_full.generate(1, 600)]
+
+    gen_chunk = RandomConfigurationGenerator(
+        slab, [len(slab) - 1], co, n_oa=20, n_rot=15, n_d=2, seed=7
+    )
+    chunk_pos = [t.atoms.positions for t in gen_chunk.generate(260, 560)]
+    for idx, pos in enumerate(chunk_pos, start=260):
+        np.testing.assert_allclose(pos, full_pos[idx - 1], atol=1e-12)
+    assert not np.allclose(full_pos[0], full_pos[256])
+
+
+def test_random_generator_adaptive_scalar_d_hi_bounds() -> None:
+    """Random adaptive trials store scalar float d_hi and obey bounds."""
+    from ase import Atoms
+    from ase.build import fcc111
+
+    slab = fcc111("Cu", size=(3, 3, 3), vacuum=8.0)
+    co = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]])
+    gen = RandomConfigurationGenerator(
+        slab,
+        [len(slab) - 1],
+        co,
+        n_oa=6,
+        n_rot=4,
+        n_d=2,
+        d_mode="adaptive",
+        hemisphere=True,
+        seed=13,
+    )
+    for trial in gen.generate():
+        d_hi = trial.meta["d_hi"]
+        d_lo = trial.meta["d_lo"]
+        assert isinstance(d_hi, float)
+        assert np.isfinite(d_hi)
+        if not trial.meta["blocked"]:
+            assert d_lo <= trial.meta["distance"] <= d_hi

@@ -23,10 +23,15 @@ adsorbate:
   prune_rmsd: 0.5
   charge: 0
   # Only used by `conformers: rotamers`:
+  # dihedrals: auto                               # hybridization-aware grids
   # dihedrals: 6                                  # 6 points per rotor
   # dihedrals: [6, 6, 6]                          # one count per rotor
   # dihedrals: [[60, 180], [180], [60, 180, 300]] # explicit per rotor
   # max_rotamers: 64
+  # include_polar_xh: true                        # include -OH/-NH2/-SH rotors
+  # preserve_chirality: false                     # keep mirror-image rotamers
+  # filter_clashes: false
+  # clash_scale: 0.65
 
 # "auto" selects every top-layer atom as a top site. A flat list of integers is
 # one core set; a list of lists declares several sites explicitly.

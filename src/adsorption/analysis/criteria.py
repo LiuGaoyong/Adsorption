@@ -56,7 +56,7 @@ from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii
 from ase.neighborlist import neighbor_list
 
-from adsorption.geometry.mic import displacements_mic, is_periodic
+from adsorption.geometry.mic import unwrap_mst
 
 __all__ = [
     "adsorbate_azimuth",
@@ -84,34 +84,11 @@ def _tags(value: Any) -> set[int]:
 
 def _unwrap_adsorbate_positions(atoms: Atoms, n_substrate: int) -> np.ndarray:
     """Return MIC-unwrapped adsorbate positions using a Prim spanning tree."""
-    pos = np.asarray(atoms.positions[n_substrate:], dtype=float).copy()
-    m = len(pos)
-    if m <= 1:
-        return pos
-    cell = np.asarray(atoms.cell.array, dtype=float)
-    pbc = np.asarray(atoms.pbc, dtype=bool)
-    if not is_periodic(cell, pbc):
-        return pos
-    # Build pairwise MIC vectors and unwrap along a minimum spanning tree so
-    # large molecules straddling a periodic boundary stay intact.
-    diff = pos[None, :, :] - pos[:, None, :]
-    mic_diff = displacements_mic(diff, cell, pbc)
-    dists = np.linalg.norm(mic_diff, axis=-1)
-    unwrapped = np.empty_like(pos)
-    unwrapped[0] = pos[0]
-    visited = np.zeros(m, dtype=bool)
-    visited[0] = True
-    for _ in range(m - 1):
-        sub = dists[np.ix_(visited, ~visited)]
-        flat_idx = int(np.argmin(sub))
-        vis_idx = np.flatnonzero(visited)
-        unv_idx = np.flatnonzero(~visited)
-        r_loc, c_loc = divmod(flat_idx, len(unv_idx))
-        u = int(vis_idx[r_loc])
-        v = int(unv_idx[c_loc])
-        unwrapped[v] = unwrapped[u] + mic_diff[u, v]
-        visited[v] = True
-    return unwrapped
+    return unwrap_mst(
+        atoms.positions[n_substrate:],
+        np.asarray(atoms.cell.array, dtype=float),
+        np.asarray(atoms.pbc, dtype=bool),
+    )
 
 
 def _lateral_images(
@@ -198,7 +175,10 @@ def nearest_site(
     centre = _heavy_centroid(atoms, n_substrate)[:2]
     points = _lateral_images(atoms, top, reference_xy=centre)
     spacing = _neighbor_spacing(points)
-    near = points[np.linalg.norm(points - centre, axis=1) < 2.5 * spacing]
+    dists_to_c = np.linalg.norm(points - centre, axis=1)
+    near = points[dists_to_c < 2.5 * spacing]
+    if len(near) == 0:
+        near = points[np.argsort(dists_to_c)[: min(12, len(points))]]
     reach = float(neighbor_tol) * spacing
     below = _lateral_images(
         atoms, np.flatnonzero(tags == int(below_tag)), reference_xy=centre
@@ -279,11 +259,15 @@ def adsorbate_azimuth(
         limit = float(bond_scale) * (radii[first] + radii[second])
         if np.linalg.norm(vector) > limit:
             continue
+        if float(np.hypot(vector[0], vector[1])) < 1e-3:
+            continue
         angle = np.degrees(np.arctan2(vector[1], vector[0])) - row_angle
         angle = angle % float(period)
         folded.append(min(angle, float(period) - angle))
     if not folded:
-        raise ValueError("The adsorbate has no bond between heavy atoms.")
+        raise ValueError(
+            "The adsorbate has no non-vertical bond between heavy atoms."
+        )
     return float(np.mean(folded))
 
 

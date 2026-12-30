@@ -11,25 +11,51 @@ not a bond length: severe overlaps are removed before any energy evaluation.
 
 from __future__ import annotations
 
+import math
+import threading
 import warnings
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any, Literal
 
 import numpy as np
-from arrayff.neighbors import distance_pairs
 from arrayff.models.pairwise.lj import KIM_LJ_PARAMETERS
+from arrayff.neighbors import distance_pairs
 
 from adsorption.base import (
     AdsorptionConfigurationFilterABC,
     Trial,
     Verdict,
 )
-from adsorption.geometry.mic import PeriodicImageTree, displacements_mic
+from adsorption.geometry.mic import (
+    PeriodicImageTree,
+    displacements_mic,
+    lattice_shifts,
+    unwrap_mst,
+)
 
 __all__ = ["GeometryFilter", "cross_pairs"]
 
 _IMAGE_CACHE_LIMIT = 8
 """Substrates whose image trees one filter keeps alive at a time."""
+
+_PROCESS_IMAGE_CACHE: OrderedDict[
+    tuple[bytes, bytes, bytes, float], _SubstrateImages
+] = OrderedDict()
+_PROCESS_IMAGE_CACHE_LOCK = threading.Lock()
+_PROCESS_IMAGE_CACHE_LIMIT = 16
+"""Process-wide bounded LRU of substrate image trees shared across chunks.
+
+Cached ``_SubstrateImages`` / ``MICKDTree`` instances are strictly read-only
+for query operations; ``_nz_shifts_cache`` is guarded by a dedicated lock so
+cross-thread sharing remains safe.
+"""
+
+_ADS_FLOOR_CACHE_LIMIT = 16
+"""Maximum adsorbate species floor matrices cached per filter instance."""
+
+_SHIFT_BUCKET_SIZE = 0.5
+"""Quantization step (Angstrom) for caching non-zero self-image shift sets."""
 
 _LJ_EQUILIBRIUM = 2.0 ** (1.0 / 6.0)
 
@@ -118,9 +144,48 @@ class _SubstrateImages:
         self.n = self._tree.n
         self.periodic = self._tree.periodic
         self.cell = self._tree.cell
+        self.inverse = self._tree.inverse
         self.axes = self._tree.axes
         self.owner = self._tree.owner
         self.tree = self._tree.tree
+        if (
+            self.periodic
+            and self.inverse is not None
+            and np.any(self.axes)
+        ):
+            heights = [
+                1.0 / float(np.linalg.norm(self.inverse[:, ax]))
+                for ax in range(3)
+                if bool(self.axes[ax])
+            ]
+            self.min_periodic_height = float(min(heights))
+        else:
+            self.min_periodic_height = float("inf")
+        self._nz_shifts_cache: dict[int, np.ndarray] = {}
+        self._shifts_lock = threading.Lock()
+
+    def nonzero_shifts(self, reach: float) -> np.ndarray:
+        """Return cached non-zero periodic lattice shifts covering ``reach``."""
+        if not self.periodic or self.cell is None:
+            return np.empty((0, 3), dtype=float)
+        bucket = max(1, int(math.ceil(float(reach) / _SHIFT_BUCKET_SIZE)))
+        with self._shifts_lock:
+            cached = self._nz_shifts_cache.get(bucket)
+        if cached is not None:
+            return cached
+        all_shifts = lattice_shifts(
+            self.cell,
+            self.axes,
+            bucket * _SHIFT_BUCKET_SIZE,
+            inverse=self.inverse,
+        )
+        nz_mask = np.einsum("ij,ij->i", all_shifts, all_shifts) > 1e-12
+        nz_shifts = all_shifts[nz_mask]
+        with self._shifts_lock:
+            if len(self._nz_shifts_cache) >= 8:
+                self._nz_shifts_cache.clear()
+            self._nz_shifts_cache[bucket] = nz_shifts
+        return nz_shifts
 
     def wrap(self, positions: np.ndarray) -> np.ndarray:
         """Wrap positions into the cell along the periodic axes."""
@@ -407,9 +472,9 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
     ) -> _SubstrateImages:
         """Return the cached image tree of one substrate.
 
-        The key is the exact bytes of the substrate positions, the cell, the
-        periodic mask and the cutoff, so a moved substrate (e.g. a relaxed
-        one) builds a new tree instead of reusing a stale one.
+        Checks the instance-local cache first (lock-free), then falls back to
+        the thread-safe process-wide LRU cache so unpickled worker filters
+        (e.g. across joblib chunks) reuse the same KD-tree.
         """
         cache = getattr(self, "_images_cache", None)
         if cache is None:
@@ -422,17 +487,131 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
             float(cutoff),
         )
         images = cache.get(key)
+        if images is not None:
+            return images
+        with _PROCESS_IMAGE_CACHE_LOCK:
+            images = _PROCESS_IMAGE_CACHE.get(key)
+            if images is not None:
+                _PROCESS_IMAGE_CACHE.move_to_end(key)
         if images is None:
-            if len(cache) >= _IMAGE_CACHE_LIMIT:
-                cache.clear()
             images = _SubstrateImages(substrate, cell, pbc, cutoff)
-            cache[key] = images
+            with _PROCESS_IMAGE_CACHE_LOCK:
+                _PROCESS_IMAGE_CACHE[key] = images
+                _PROCESS_IMAGE_CACHE.move_to_end(key)
+                if len(_PROCESS_IMAGE_CACHE) > _PROCESS_IMAGE_CACHE_LIMIT:
+                    _PROCESS_IMAGE_CACHE.popitem(last=False)
+        if len(cache) >= _IMAGE_CACHE_LIMIT:
+            cache.clear()
+        cache[key] = images
         return images
 
+    def _adsorbate_floor_data(
+        self, ads_nums: np.ndarray
+    ) -> tuple[np.ndarray, float]:
+        """Return cached ``(floor_matrix, max_floor)`` for an adsorbate."""
+        cache = getattr(self, "_ads_floor_cache", None)
+        if cache is None:
+            cache = {}
+            self._ads_floor_cache = cache
+        key = np.ascontiguousarray(ads_nums, dtype=np.int64).tobytes()
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        m = len(ads_nums)
+        left = np.repeat(ads_nums, m)
+        right = np.tile(ads_nums, m)
+        mat = self._pair_floors(left, right).reshape(m, m)
+        max_f = float(np.max(mat)) if mat.size else 0.0
+        entry = (mat, max_f)
+        if len(cache) >= _ADS_FLOOR_CACHE_LIMIT:
+            cache.clear()
+        cache[key] = entry
+        return entry
+
+    def _self_image_clash(
+        self,
+        adsorbate: np.ndarray,
+        ads_nums: np.ndarray,
+        images: _SubstrateImages,
+        n_substrate: int,
+        *,
+        ads_floor_matrix: np.ndarray | None = None,
+        max_ads_floor: float | None = None,
+        nz_shifts: np.ndarray | None = None,
+    ) -> Verdict | None:
+        """Return a rejection verdict if the adsorbate clashes with its image.
+
+        Uses the exact Cauchy-Schwarz lower bound ``images.min_periodic_height``
+        on every non-zero periodic lattice vector to skip normal-sized cells
+        in O(1) time.
+        """
+        if not images.periodic or len(adsorbate) == 0 or images.cell is None:
+            return None
+        min_h = images.min_periodic_height
+        if ads_floor_matrix is None or max_ads_floor is None:
+            ads_floor_matrix, max_ads_floor = self._adsorbate_floor_data(
+                ads_nums
+            )
+        # Fast O(1) skip when raw span cannot possibly reach a periodic image
+        # or wrap across opposite periodic boundaries.
+        raw_rad = (
+            float(
+                np.linalg.norm(
+                    adsorbate - adsorbate.mean(axis=0), axis=-1
+                ).max()
+            )
+            if len(adsorbate) > 1
+            else 0.0
+        )
+        if 2.0 * raw_rad + max(max_ads_floor, 2.5) <= min_h:
+            return None
+        # Keep intact molecules (> L/2 wide) untouched when MST edges <= 3.0 A.
+        u_pos = unwrap_mst(
+            adsorbate, images.cell, images.axes, contiguous_tol=3.0
+        )
+        u_rad = (
+            float(
+                np.linalg.norm(u_pos - u_pos.mean(axis=0), axis=-1).max()
+            )
+            if len(u_pos) > 1
+            else 0.0
+        )
+        reach = 2.0 * u_rad + max_ads_floor
+        if reach <= min_h:
+            return None
+        if nz_shifts is None:
+            nz_shifts = images.nonzero_shifts(reach)
+        if len(nz_shifts) == 0:
+            return None
+        # Pairwise inter-image displacements: (S, m, m, 3)
+        base = u_pos[None, :, :] - u_pos[:, None, :]
+        vecs = base[None, :, :, :] + nz_shifts[:, None, None, :]
+        dists = np.linalg.norm(vecs, axis=-1)
+        slacks = dists - ads_floor_matrix[None, :, :]
+        flat_min = int(np.argmin(slacks))
+        min_slack = float(slacks.ravel()[flat_min])
+        if min_slack >= 0.0:
+            return None
+        m = len(u_pos)
+        _, rem = divmod(flat_min, m * m)
+        i_loc, j_loc = divmod(rem, m)
+        return Verdict(
+            accepted=False,
+            value=min_slack,
+            reason="floor",
+            detail={
+                "pair": (int(i_loc) + n_substrate, int(j_loc) + n_substrate),
+                "r": float(dists.ravel()[flat_min]),
+                "floor": float(ads_floor_matrix[i_loc, j_loc]),
+                "self_image": True,
+            },
+        )
+
     def __getstate__(self) -> dict[str, Any]:
-        """Drop the image trees before pickling (workers rebuild them)."""
+        """Drop the image trees and caches before pickling."""
         state = dict(self.__dict__)
         state.pop("_images_cache", None)
+        state.pop("_ads_floor_cache", None)
         return state
 
     def _evaluate(self, trial: Trial) -> Verdict:
@@ -451,6 +630,8 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
             Verdict: Accepted when ``slack_min >= 0``; ``value`` is the
             minimum slack and ``detail`` names the closest pair.
         """
+        if trial.meta.get("blocked"):
+            return Verdict(False, None, "blocked", None)
         n_substrate = trial.natoms_substrate
         positions = trial.atoms.positions
         numbers = np.asarray(trial.atoms.numbers, dtype=int)
@@ -464,6 +645,11 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         )
         left, ads, distance = images.query_raw(adsorbate)
         if len(left) == 0:
+            self_clash = self._self_image_clash(
+                adsorbate, numbers[n_substrate:], images, n_substrate
+            )
+            if self_clash is not None:
+                return self_clash
             return Verdict(True, value=float("inf"), reason="ok")
         right = ads + n_substrate
         floors = self._pair_floors(numbers[left], numbers[right])
@@ -471,6 +657,12 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         position = int(np.argmin(slack))
         value = float(slack[position])
         accepted = value >= 0.0
+        if accepted:
+            self_clash = self._self_image_clash(
+                adsorbate, numbers[n_substrate:], images, n_substrate
+            )
+            if self_clash is not None:
+                return self_clash
         return Verdict(
             accepted=accepted,
             value=value,
@@ -490,6 +682,8 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         pbc: np.ndarray,
         ads_positions_batch: np.ndarray,
         adsorbate_numbers: np.ndarray,
+        *,
+        blocked: np.ndarray | None = None,
     ) -> list[Verdict]:
         """Screen ``B`` adsorbate placements against one rigid substrate.
 
@@ -506,6 +700,9 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
             ads_positions_batch: Batch of adsorbate positions, shape
                 ``(B, m, 3)``.
             adsorbate_numbers: Adsorbate atomic numbers, shape ``(m,)``.
+            blocked: Optional boolean mask of shape ``(B,)`` marking trials
+                already blocked by adaptive placement; they are rejected with
+                reason ``"blocked"`` without querying the tree or self-images.
 
         Returns:
             list[Verdict]: One geometric verdict per candidate in the batch.
@@ -518,6 +715,19 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         n_batch, n_ads, _ = batch.shape
         if n_batch == 0:
             return []
+        blocked_mask: np.ndarray | None = None
+        if blocked is not None:
+            blocked_mask = np.asarray(blocked, dtype=bool).ravel()
+            if blocked_mask.shape != (n_batch,):
+                raise ValueError(
+                    f"blocked must have shape ({n_batch},), "
+                    f"got {blocked_mask.shape}."
+                )
+            if bool(np.all(blocked_mask)):
+                return [
+                    Verdict(False, None, "blocked", None)
+                    for _ in range(n_batch)
+                ]
         sub_nums = np.asarray(substrate_numbers, dtype=int)
         ads_nums = np.asarray(adsorbate_numbers, dtype=int)
         n_substrate = len(sub_nums)
@@ -530,11 +740,57 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
         )
         flat_ads = batch.reshape(n_batch * n_ads, 3)
         left, flat_idx, distance = images.query_raw(flat_ads)
+
+        # Precompute batch-invariant self-image metadata once for small cells.
+        check_self = False
+        ads_floor_mat: np.ndarray | None = None
+        max_ads_floor: float | None = None
+        if images.periodic and n_ads > 0:
+            ads_floor_mat, max_ads_floor = self._adsorbate_floor_data(
+                ads_nums
+            )
+            # Check max raw bounding radius across the batch once.
+            if n_ads > 1:
+                centered = batch - batch.mean(axis=1, keepdims=True)
+                max_batch_rad = float(
+                    np.linalg.norm(centered, axis=-1).max()
+                )
+            else:
+                max_batch_rad = 0.0
+            check_self = (
+                2.0 * max_batch_rad + max(max_ads_floor, 2.5)
+                > images.min_periodic_height
+            )
+
         if len(left) == 0:
-            return [
-                Verdict(True, value=float("inf"), reason="ok")
-                for _ in range(n_batch)
-            ]
+            if not check_self:
+                return [
+                    Verdict(False, None, "blocked", None)
+                    if blocked_mask is not None and bool(blocked_mask[idx])
+                    else Verdict(True, value=float("inf"), reason="ok")
+                    for idx in range(n_batch)
+                ]
+            verdicts_empty: list[Verdict] = []
+            for idx in range(n_batch):
+                if blocked_mask is not None and bool(blocked_mask[idx]):
+                    verdicts_empty.append(
+                        Verdict(False, None, "blocked", None)
+                    )
+                    continue
+                clash = self._self_image_clash(
+                    batch[idx],
+                    ads_nums,
+                    images,
+                    n_substrate,
+                    ads_floor_matrix=ads_floor_mat,
+                    max_ads_floor=max_ads_floor,
+                )
+                verdicts_empty.append(
+                    clash
+                    if clash is not None
+                    else Verdict(True, value=float("inf"), reason="ok")
+                )
+            return verdicts_empty
 
         batch_ids = flat_idx // n_ads
         local_ads = flat_idx % n_ads
@@ -556,14 +812,41 @@ class GeometryFilter(AdsorptionConfigurationFilterABC):
 
         verdicts: list[Verdict] = []
         for idx in range(n_batch):
+            if blocked_mask is not None and bool(blocked_mask[idx]):
+                verdicts.append(Verdict(False, None, "blocked", None))
+                continue
             lo = int(starts[idx])
             hi = int(ends[idx])
             if lo == hi:
+                if check_self:
+                    clash = self._self_image_clash(
+                        batch[idx],
+                        ads_nums,
+                        images,
+                        n_substrate,
+                        ads_floor_matrix=ads_floor_mat,
+                        max_ads_floor=max_ads_floor,
+                    )
+                    if clash is not None:
+                        verdicts.append(clash)
+                        continue
                 verdicts.append(Verdict(True, value=float("inf"), reason="ok"))
                 continue
             pos = lo + int(np.argmin(s_slack[lo:hi]))
             val = float(s_slack[pos])
             ok = val >= 0.0
+            if ok and check_self:
+                clash = self._self_image_clash(
+                    batch[idx],
+                    ads_nums,
+                    images,
+                    n_substrate,
+                    ads_floor_matrix=ads_floor_mat,
+                    max_ads_floor=max_ads_floor,
+                )
+                if clash is not None:
+                    verdicts.append(clash)
+                    continue
             verdicts.append(
                 Verdict(
                     accepted=ok,

@@ -84,6 +84,61 @@ def _is_default_anchor(anchor: Anchor | ResolvedAnchor) -> bool:
     return isinstance(anchor, str) and anchor == "com"
 
 
+def _ceiling_image_mask(
+    substrate_positions: np.ndarray,
+    center: np.ndarray,
+    offsets: np.ndarray,
+    normal: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+) -> np.ndarray | None:
+    """Flag periodic substrate images lying across an outward vacuum gap."""
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    if not np.any(pbc_arr) or len(offsets) == 0:
+        return None
+    cell_arr = np.asarray(cell, dtype=float)
+    if abs(float(np.linalg.det(cell_arr))) <= 1e-12:
+        return None
+    inv_cell = np.linalg.inv(cell_arr)
+    raw_frac = (np.asarray(substrate_positions, dtype=float) @ inv_cell) % 1.0
+    ctr_frac = (np.asarray(center, dtype=float) @ inv_cell) % 1.0
+    img_disp = -np.asarray(offsets, dtype=float)
+    mask = np.zeros(len(offsets), dtype=bool)
+
+    for ax in range(3):
+        if not bool(pbc_arr[ax]):
+            continue
+        col = inv_cell[:, ax]
+        col_norm = float(np.linalg.norm(col))
+        if col_norm <= 1e-12:
+            continue
+        h_ax = 1.0 / col_norm
+        u_ax = col * h_ax
+        n_dot = float(np.dot(normal, u_ax))
+        if abs(n_dot) < 0.2:
+            continue
+        # Orient u_ax along the outward normal so positive projection points
+        # into the outward vacuum gap.
+        sign = 1.0 if n_dot > 0.0 else -1.0
+        f_vals = np.sort((sign * raw_frac[:, ax]) % 1.0)
+        gaps = np.empty(len(f_vals), dtype=float)
+        if len(f_vals) > 1:
+            gaps[:-1] = np.diff(f_vals)
+        gaps[-1] = 1.0 - float(f_vals[-1]) + float(f_vals[0])
+        best_i = int(np.argmax(gaps))
+        gap_ang = float(gaps[best_i]) * h_ax
+        if gap_ang <= 3.5:
+            continue
+        # Signed distance from center to the slab edge bordering the vacuum.
+        f_edge = float(f_vals[best_i])
+        f_ctr = float((sign * ctr_frac[ax]) % 1.0)
+        d_edge = ((f_edge - f_ctr + 0.5) % 1.0 - 0.5) * h_ax
+        proj = img_disp @ (sign * u_ax)
+        mask |= proj > d_edge + 0.5 * gap_ang
+
+    return mask
+
+
 class AdsorptionConfigurationGenerator(
     _AxisExpansionMixin,
     AdsorptionConfigurationGeneratorABC,
@@ -271,9 +326,11 @@ class AdsorptionConfigurationGenerator(
         self._rotated: dict[tuple[int, int], np.ndarray] = {}
         # Adaptive mode: the substrate images near each site and the lower
         # end points of every direction at orientation ``j``.
-        self._environments: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._environments: dict[
+            int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
+        ] = {}
         self._adaptive_low: dict[
-            tuple[int, int], tuple[np.ndarray, float, np.ndarray]
+            tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray]
         ] = {}
         self._static_templates: dict[int, dict[str, Any]] = {}
 
@@ -393,12 +450,16 @@ class AdsorptionConfigurationGenerator(
             self._rotated[key] = rotated
         return rotated
 
-    def _environment(self, position: int) -> tuple[np.ndarray, np.ndarray]:
+    def _environment(
+        self, position: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         """Return the substrate images that can constrain a component.
 
         An image farther from the site centre than
         ``d_hi + max |u_b| + max f_ab`` cannot come within its floor of any
-        adsorbate atom at a distance up to ``d_hi``.
+        adsorbate atom at a distance up to ``d_hi``. Periodic ceiling images
+        shifted strictly above the substrate along the site normal are flagged
+        in the third element so they cap ``d_hi`` instead of inflating ``d*``.
         """
         cached = self._environments.get(position)
         if cached is None:
@@ -418,14 +479,29 @@ class AdsorptionConfigurationGenerator(
                 + float(np.linalg.norm(body, axis=1).max())
                 + largest_floor
             )
-            cached = adaptive_environment(
+            center = np.asarray(component.site.center, dtype=float)
+            offsets, numbers = adaptive_environment(
                 self.substrate.positions,
                 self.substrate.numbers,
-                np.asarray(component.site.center, dtype=float),
+                center,
                 reach,
                 cell=self.substrate.cell.array,
                 pbc=self.substrate.pbc,
             )
+            ceiling_mask: np.ndarray | None = None
+            try:
+                normal = np.asarray(component.site.normal, dtype=float)
+                ceiling_mask = _ceiling_image_mask(
+                    self.substrate.positions,
+                    center,
+                    offsets,
+                    normal,
+                    self.substrate.cell.array,
+                    self.substrate.pbc,
+                )
+            except ValueError:
+                ceiling_mask = None
+            cached = (offsets, numbers, ceiling_mask)
             self._environments[position] = cached
         return cached
 
@@ -434,7 +510,7 @@ class AdsorptionConfigurationGenerator(
         position: int,
         directions: np.ndarray,
         body: np.ndarray,
-    ) -> tuple[np.ndarray, float, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return the adaptive end points of the given directions.
 
         Args:
@@ -443,29 +519,33 @@ class AdsorptionConfigurationGenerator(
             body: Rotated anchor-relative adsorbate vectors.
 
         Returns:
-            tuple[np.ndarray, float, np.ndarray]: Lower end points, the upper
-            end point and the blocked mask (see
-            :func:`adsorption.geometry.adaptive_bounds`).
+            tuple[np.ndarray, np.ndarray, np.ndarray]: Lower end points,
+            per-direction upper end points (capped by any ceiling obstacle)
+            and the blocked mask.
         """
         bound: BoundAdsorbate = self._components[position].adsorbate
-        offsets, numbers = self._environment(position)
-        d_star = adaptive_contact(
+        offsets, numbers, ceiling_mask = self._environment(position)
+        d_star, d_ceil = adaptive_contact(
             offsets,
             numbers,
             directions,
             body,
             bound.rigid.atoms.numbers,
             scale=bound.d_contact_scale,
+            d_floor=float(bound.d_floor),
+            ceiling_mask=ceiling_mask,
+            return_ceiling=True,
         )
         low = np.maximum(d_star + _ADAPTIVE_MARGIN, float(bound.d_floor))
-        high = float(bound.d_hi)  # type: ignore[arg-type]
-        return low, high, low > high
+        base_hi = float(bound.d_hi)  # type: ignore[arg-type]
+        highs = np.minimum(base_hi, d_ceil - _ADAPTIVE_MARGIN)
+        return low, highs, low > highs
 
     def _adaptive_row(
         self,
         position: int,
         j: int,
-    ) -> tuple[np.ndarray, float, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return the adaptive end points of all directions at orientation j."""
         key = (position, int(j))
         cached = self._adaptive_low.get(key)
@@ -607,12 +687,12 @@ class AdsorptionConfigurationGenerator(
         np.ndarray,
         np.ndarray | None,
         np.ndarray | None,
-        float | None,
+        np.ndarray | None,
     ]:
         """Compute adsorbate coordinates for a contiguous component slice.
 
         Returns ``(ads_pos, i_arr, j_arr, k_arr, distances, d_lo_arr,
-        blocked_arr, d_hi)`` without constructing any :class:`ase.Atoms`
+        blocked_arr, d_hi_arr)`` without constructing any :class:`ase.Atoms`
         objects. ``ads_pos`` has shape ``(B, n_ads, 3)``.
         """
         component = self._components[position]
@@ -640,25 +720,27 @@ class AdsorptionConfigurationGenerator(
 
         d_lo_arr: np.ndarray | None = None
         blocked_arr: np.ndarray | None = None
-        d_hi_val: float | None = None
+        d_hi_arr: np.ndarray | None = None
         if bound.adaptive:
             distances = np.empty(count, dtype=float)
             d_lo_arr = np.empty(count, dtype=float)
+            d_hi_arr = np.empty(count, dtype=float)
             blocked_arr = np.empty(count, dtype=bool)
-            d_hi_val = float(bound.d_hi)  # type: ignore[arg-type]
             for jv in uniq_j.tolist():
-                lows, high, blocked = self._adaptive_row(position, int(jv))
+                lows, highs, blocked = self._adaptive_row(position, int(jv))
                 mask = j_arr == jv
                 sel_i = i_arr[mask] - 1
                 sel_k = k_arr[mask]
                 lo_v = lows[sel_i]
+                hi_v = highs[sel_i]
                 d_lo_arr[mask] = lo_v
+                d_hi_arr[mask] = hi_v
                 blocked_arr[mask] = blocked[sel_i]
                 if n_d == 1:
                     distances[mask] = lo_v
                 else:
                     step = np.where(
-                        lo_v >= high, 0.0, (high - lo_v) / float(n_d - 1)
+                        lo_v >= hi_v, 0.0, (hi_v - lo_v) / float(n_d - 1)
                     )
                     distances[mask] = lo_v + step * (sel_k - 1).astype(float)
         else:
@@ -674,7 +756,7 @@ class AdsorptionConfigurationGenerator(
             distances,
             d_lo_arr,
             blocked_arr,
-            d_hi_val,
+            d_hi_arr,
         )
 
     def _build(
@@ -697,13 +779,14 @@ class AdsorptionConfigurationGenerator(
         direction = np.asarray(bound.directions[i - 1], dtype=float)
         adaptive: dict[str, Any] = {}
         if bound.adaptive:
-            lows, high, blocked = self._adaptive_row(position, j)
+            lows, highs, blocked = self._adaptive_row(position, j)
             low = float(lows[i - 1])
+            high = float(highs[i - 1])
             distance = self._adaptive_distance(low, high, component.n_d, k)
             adaptive = {
                 "d_mode": "adaptive",
                 "d_lo": low,
-                "d_hi": float(high),
+                "d_hi": high,
                 "blocked": bool(blocked[i - 1]),
             }
         else:

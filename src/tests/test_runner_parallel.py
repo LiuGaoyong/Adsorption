@@ -683,3 +683,129 @@ def test_mpi_runner_matches_serial_mocked(
     assert (tmp_path / "serial" / "records.jsonl").read_bytes() == (
         tmp_path / "mpi" / "records.jsonl"
     ).read_bytes()
+
+
+def test_runner_serial_engine_forces_single_job(tmp_path: Path) -> None:
+    """Explicit parallel.engine='serial' overrides n_jobs=-1 cleanly."""
+    cfg: dict[str, Any] = {
+        "substrate": {
+            "_target_": "ase.build.fcc111",
+            "symbol": "Cu",
+            "size": [2, 2, 3],
+            "vacuum": 8.0,
+        },
+        "adsorbate": {"_target_": "ase.build.molecule", "name": "CO"},
+        "sites": {
+            "_target_": "adsorption.geometry.ExplicitSites",
+            "cores": [[11]],
+        },
+        "protocol": {"n_oa": 4, "n_rot": 2, "n_d": 2, "hemisphere": True},
+        "filters": [{"_target_": "adsorption.filters.GeometryFilter"}],
+        "parallel": {"engine": "serial", "n_jobs": -1},
+        "storage": {"records": "accepted", "xyz": True},
+        "outputs": str(tmp_path / "run_out"),
+    }
+    summary = run_config(cfg)
+    assert summary.engine == "serial"
+    assert summary.total == 8
+
+
+def test_worker_factory_shm_strips_substrate_arrays() -> None:
+    """POSIX SharedArrayBundle strips substrate positions and numbers."""
+    import pickle
+
+    import arrayff.parallel as aff_parallel
+    from ase.build import fcc111, molecule
+
+    from adsorption import AdsorptionConfigurationGenerator, GeometryFilter
+    from adsorption.runner.engines import _FilterWorkerFactory
+
+    big_slab = fcc111("Cu", size=(8, 8, 6), vacuum=8.0)
+    gen = AdsorptionConfigurationGenerator(
+        big_slab,
+        [len(big_slab) - 1],
+        molecule("CO"),
+        n_oa=2,
+        n_rot=1,
+        n_d=1,
+    )
+    gf = GeometryFilter()
+    raw_bytes = len(pickle.dumps(_FilterWorkerFactory((gf,), 1, gen)))
+    array_bytes = big_slab.positions.nbytes + big_slab.numbers.nbytes
+    with aff_parallel.SharedArrayBundle(
+        {
+            "positions": np.ascontiguousarray(
+                big_slab.positions, dtype=np.float64
+            ),
+            "numbers": np.ascontiguousarray(big_slab.numbers, dtype=np.int64),
+        }
+    ) as bundle:
+        factory = _FilterWorkerFactory(
+            (gf,), 1, gen, substrate_shm_ref=bundle.ref
+        )
+        blob = pickle.dumps(factory)
+        assert raw_bytes - len(blob) > array_bytes // 2
+        restored = pickle.loads(blob)
+        actor = restored(0)
+        assert actor._generator is not None
+        assert len(actor._generator.substrate) == len(big_slab)
+        assert np.array_equal(
+            actor._generator.substrate.positions, big_slab.positions
+        )
+        assert not actor._generator.substrate.positions.flags.writeable
+
+
+def test_parallel_tail_basin_dedup_matches_serial(tmp_path: Path) -> None:
+    """Deferred tail BasinDeduplicator under joblib matches serial run."""
+    cfg_base: dict[str, Any] = {
+        "substrate": {
+            "_target_": "ase.build.fcc111",
+            "symbol": "Cu",
+            "size": [2, 2, 3],
+            "vacuum": 8.0,
+        },
+        "adsorbate": {"_target_": "ase.build.molecule", "name": "CO"},
+        "sites": "auto",
+        "protocol": {"n_oa": 4, "n_rot": 2, "n_d": 2, "hemisphere": True},
+        "filters": [
+            {"_target_": "adsorption.filters.GeometryFilter"},
+            {
+                "_target_": "adsorption.dedup.BasinDeduplicator",
+                "method": "bondlist",
+                "cutoff": 5.0,
+                "resolution": 0.05,
+            },
+        ],
+        "storage": {"records": "accepted", "xyz": False},
+    }
+    s_res = run_config(
+        {
+            **cfg_base,
+            "parallel": {"engine": "serial", "n_jobs": 1},
+            "outputs": str(tmp_path / "ser"),
+        }
+    )
+    p_res = run_config(
+        {
+            **cfg_base,
+            "parallel": {"engine": "joblib", "n_jobs": 2},
+            "outputs": str(tmp_path / "par"),
+        }
+    )
+    assert s_res.total == p_res.total
+    assert s_res.accepted == p_res.accepted
+    s_ids = [
+        json.loads(line)["index"]
+        for line in (tmp_path / "ser" / "records.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    p_ids = [
+        json.loads(line)["index"]
+        for line in (tmp_path / "par" / "records.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert p_ids == s_ids

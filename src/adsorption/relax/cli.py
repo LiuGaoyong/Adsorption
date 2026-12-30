@@ -119,7 +119,9 @@ def _run(args: argparse.Namespace) -> int:
         cluster_address=_pick(args, config, "cluster_address", None),
         scheduler_file=_pick(args, config, "scheduler_file", None),
         interface=_pick(args, config, "interface", None),
-        resume=not args.no_resume,
+        resume=(
+            False if args.no_resume else bool(config.get("resume", True))
+        ),
         n_substrate=_pick(args, config, "n_substrate", None),
         reference=bool(args.reference or config.get("reference", False)),
         flush_every=int(_pick(args, config, "flush_every", 16)),

@@ -16,7 +16,9 @@ from adsorption.generate.sampling import (
     DEFAULT_D_CONTACT_SCALE,
     DEFAULT_D_FLOOR,
     DEFAULT_D_MAX,
+    DEFAULT_D_MAX_RADIUS_SCALE,
     DEFAULT_D_MIN,
+    DEFAULT_D_MIN_RADIUS_SCALE,
     DEFAULT_D_MODE,
     DEFAULT_D_PAD,
     DistanceMode,
@@ -71,12 +73,14 @@ def coverage_radius_to_grid(
 
     On the unit sphere ``S^2`` of area ``4*pi``, spherical caps of angular
     radius ``theta`` have area ``2*pi*(1 - cos(theta))``, giving the spherical
-    Fibonacci covering count ``N_oa = ceil(4 / (1 - cos(theta)) * 0.5)``.
-    On ``SO(3)`` (volume ``8*pi^2`` in half-angle coordinates ``theta / 2``),
-    the geodesic ball of rotation-angle radius ``theta`` has volume
-    ``(4*pi/3) * (theta/2)^3`` (small-angle limit), yielding
-    ``N_rot = ceil(6*pi / (theta/2)^3 / 2)`` (calibrated to Super-Fibonacci
-    covering efficiency).
+    Fibonacci count ``N_oa = ceil(1.25 * 4*pi / (2*pi*(1 - cos(theta))))``.
+    On ``SO(3) ~ RP^3`` (unit-quaternion hemisphere volume ``pi^2`` in
+    half-angle metric ``r = theta / 2``), the exact geodesic ball of radius
+    ``r`` on unit ``S^3`` has volume ``2*pi*(r - 0.5*sin(2*r))`` (approaching
+    ``(4*pi/3) * r^3`` at small angles), yielding
+    ``N_rot = ceil(1.5 * pi^2 / V_{S^3}(theta/2))``. Note that the factor
+    ``1.5`` is a compact budget-calibrated lower bound; empirical
+    Super-Fibonacci covering radii are modestly larger than ``theta_cov_deg``.
 
     Args:
         theta_cov_deg: Target angular covering radius in degrees
@@ -106,10 +110,20 @@ def coverage_radius_to_grid(
     cap_area = 2.0 * math.pi * (1.0 - math.cos(theta))
     n_oa = max(4, int(math.ceil(1.25 * (4.0 * math.pi) / max(cap_area, 1e-12))))
 
-    # Geodesic ball covering on SO(3) (total volume pi^2 on RP^3; ball of
-    # half-angle r = theta/2 has volume (4/3)*pi*r^3, packing efficiency ~1.5).
+    # Exact geodesic ball volume on unit S^3 / RP^3 (total volume pi^2) for
+    # half-angle radius r = theta / 2: V(r) = 2*pi*(r - 0.5*sin(2*r)).
     half_angle = 0.5 * theta
-    ball_vol = (4.0 / 3.0) * math.pi * (half_angle**3)
+    if half_angle < 1e-4:
+        ball_vol = (
+            (4.0 / 3.0)
+            * math.pi
+            * (half_angle**3)
+            * (1.0 - 0.4 * half_angle * half_angle)
+        )
+    else:
+        ball_vol = (
+            2.0 * math.pi * (half_angle - 0.5 * math.sin(2.0 * half_angle))
+        )
     n_rot = max(
         4, int(math.ceil(1.5 * (math.pi**2) / max(ball_vol, 1e-12)))
     )
@@ -132,13 +146,55 @@ def coverage_radius_to_grid(
 
 
 LADDER_RUNGS: dict[LadderLevel, LadderRung] = {
-    "L1": coverage_radius_to_grid(45.0, d_step=0.50, level="L1"),
-    "L2": coverage_radius_to_grid(32.0, d_step=0.35, level="L2"),
-    "L3": coverage_radius_to_grid(24.0, d_step=0.25, level="L3"),
-    "L4": coverage_radius_to_grid(18.0, d_step=0.20, level="L4"),
-    "L5": coverage_radius_to_grid(14.0, d_step=0.15, level="L5"),
+    "L1": LadderRung(
+        level="L1",
+        theta_cov_deg=58.6,
+        n_oa=7,
+        n_rot=71,
+        d_step=0.50,
+        n_d=7,
+    ),
+    "L2": LadderRung(
+        level="L2",
+        theta_cov_deg=45.1,
+        n_oa=12,
+        n_rot=141,
+        d_step=0.35,
+        n_d=10,
+    ),
+    "L3": LadderRung(
+        level="L3",
+        theta_cov_deg=31.3,
+        n_oa=25,
+        n_rot=438,
+        d_step=0.25,
+        n_d=13,
+    ),
+    "L4": LadderRung(
+        level="L4",
+        theta_cov_deg=22.2,
+        n_oa=50,
+        n_rot=1116,
+        d_step=0.20,
+        n_d=16,
+    ),
+    "L5": LadderRung(
+        level="L5",
+        theta_cov_deg=15.6,
+        n_oa=100,
+        n_rot=3200,
+        d_step=0.15,
+        n_d=21,
+    ),
 }
-"""Predefined equal-angle covering-radius rungs from coarse L1 to fine L5."""
+"""Exact convex-hull equal-covering-radius rungs from coarse L1 to fine L5.
+
+Pairs spherical Fibonacci direction counts ``n_oa`` on ``S^2`` with
+Super-Fibonacci quaternion counts ``n_rot`` on ``SO(3)`` whose exact
+convex-hull covering radii agree within 0.2 deg (58.6 deg down to 15.6 deg).
+Use :func:`coverage_radius_to_grid` for analytical inversion at arbitrary
+custom target angles.
+"""
 
 
 def ladder_rung(level: str | float) -> LadderRung:
@@ -162,6 +218,8 @@ def sampling_from_ladder(
     d_mode: DistanceMode = DEFAULT_D_MODE,
     d_min: float | None = DEFAULT_D_MIN,
     d_max: float = DEFAULT_D_MAX,
+    d_min_radius_scale: float = DEFAULT_D_MIN_RADIUS_SCALE,
+    d_max_radius_scale: float = DEFAULT_D_MAX_RADIUS_SCALE,
     d_step: float | None = None,
     d_floor: float = DEFAULT_D_FLOOR,
     d_pad: float = DEFAULT_D_PAD,
@@ -181,6 +239,8 @@ def sampling_from_ladder(
         d_mode: ``"array"`` or ``"adaptive"``.
         d_min: Lower anchor distance bound (``None`` for contact distance).
         d_max: Upper anchor distance bound in Angstrom.
+        d_min_radius_scale: Radius coefficient added to ``d_min``.
+        d_max_radius_scale: Radius coefficient added to ``d_max``.
         d_step: Optional radial step override in Angstrom (defaults to the
             rung's bijective ``d_step``).
         d_floor: Adaptive lower floor in Angstrom.
@@ -201,6 +261,8 @@ def sampling_from_ladder(
         d_step=eff_step,
         d_min=d_min,
         d_max=d_max,
+        d_min_radius_scale=d_min_radius_scale,
+        d_max_radius_scale=d_max_radius_scale,
         d_contact_scale=d_contact_scale,
         hemisphere=hemisphere,
         include_normal=include_normal,

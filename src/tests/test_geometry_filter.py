@@ -162,3 +162,204 @@ def test_pairs_beyond_the_floor_do_not_change_the_verdict() -> None:
         assert left.accepted == right.accepted
         assert left.reason == right.reason
         assert left.value == pytest.approx(right.value)
+
+
+def test_self_image_clash_single_and_batch_and_lru_cache() -> None:
+    """Small-cell self-image clashes reject in single/batch; LRU shares tree."""
+    import pickle
+
+    from ase import Atoms
+    from ase.build import fcc111
+
+    small_slab = fcc111("Cu", size=(1, 1, 2), vacuum=10.0)
+    small_slab.pbc = (True, True, False)
+    z_top = float(small_slab.positions[:, 2].max()) + 3.0
+    ads_clash = Atoms("CC", positions=[[0.0, 0.0, z_top], [1.5, 0.0, z_top]])
+    gf = GeometryFilter(scale=1.0)
+    t_clash = Trial(
+        atoms=small_slab.copy() + ads_clash,
+        index=1,
+        n_total=1,
+        meta={"n_substrate": len(small_slab)},
+    )
+    v_single = gf.evaluate(t_clash)
+    v_batch = gf.evaluate_positions_batch(
+        small_slab.positions,
+        small_slab.numbers,
+        small_slab.cell.array,
+        small_slab.pbc,
+        ads_clash.positions[None, :, :],
+        ads_clash.numbers,
+    )[0]
+    assert not v_single.accepted and not v_batch.accepted
+    assert v_single.detail is not None and v_single.detail.get("self_image")
+    assert v_batch.detail is not None and v_batch.detail.get("self_image")
+    assert v_single.value == pytest.approx(v_batch.value, abs=1e-12)
+
+    # Blocked mask in evaluate_positions_batch matches single-trial blocked.
+    v_blk = gf.evaluate_positions_batch(
+        small_slab.positions,
+        small_slab.numbers,
+        small_slab.cell.array,
+        small_slab.pbc,
+        ads_clash.positions[None, :, :],
+        ads_clash.numbers,
+        blocked=np.array([True]),
+    )[0]
+    assert not v_blk.accepted and v_blk.reason == "blocked"
+
+    norm_slab = fcc111("Cu", size=(3, 3, 2), vacuum=10.0)
+    norm_slab.pbc = (True, True, False)
+    z_n = float(norm_slab.positions[:, 2].max()) + 3.0
+    a1 = norm_slab.cell.array[0]
+    co_wrap = Atoms(
+        "CO",
+        positions=[
+            np.array([0.1, 0.1, z_n]),
+            np.array([0.1, 0.1, z_n]) + a1 - np.array([1.15, 0.0, 0.0]),
+        ],
+    )
+    t_wrap = Trial(
+        atoms=norm_slab.copy() + co_wrap,
+        index=1,
+        n_total=1,
+        meta={"n_substrate": len(norm_slab)},
+    )
+    assert gf.evaluate(t_wrap).accepted is True
+
+    gf2: GeometryFilter = pickle.loads(pickle.dumps(gf))
+    img1 = gf._substrate_images(
+        norm_slab.positions, norm_slab.cell.array, norm_slab.pbc, 4.0
+    )
+    img2 = gf2._substrate_images(
+        norm_slab.positions, norm_slab.cell.array, norm_slab.pbc, 4.0
+    )
+    assert img1 is img2
+
+
+def test_geometry_filter_4x4_matches_without_self_image_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a 4x4 Cu(111) slab self-image never fires; verdicts stay identical."""
+    from ase.build import fcc111, molecule
+
+    from adsorption import AdsorptionConfigurationGenerator
+
+    slab = fcc111("Cu", size=(4, 4, 4), vacuum=8.0, orthogonal=True)
+    slab.pbc = (True, True, False)
+    gen = AdsorptionConfigurationGenerator(
+        slab, [len(slab) - 1], molecule("CH3CH2OH"), n_oa=6, n_rot=4, n_d=3
+    )
+    trials = list(gen.generate())
+    gf_new = GeometryFilter(scale=1.0)
+    verdicts_new = [gf_new.evaluate(t) for t in trials]
+
+    gf_old = GeometryFilter(scale=1.0)
+    monkeypatch.setattr(gf_old, "_self_image_clash", lambda *a, **kw: None)
+    verdicts_old = [gf_old.evaluate(t) for t in trials]
+
+    for vn, vo in zip(verdicts_new, verdicts_old, strict=True):
+        assert vn.accepted == vo.accepted
+        assert vn.reason == vo.reason
+        assert vn.value == pytest.approx(vo.value, abs=1e-12)
+        assert not (vn.detail and vn.detail.get("self_image"))
+
+
+def test_fix_rigid_body_periodic_wrap_and_legacy_no_cell() -> None:
+    """FixRigidBody unwraps boundary-straddling dimers, even without cell."""
+    from ase import Atoms
+
+    from adsorption.filters.rigid import FixRigidBody
+    from adsorption.geometry.mic import displacements_mic
+
+    box = np.diag([10.0, 10.0, 15.0])
+    dimer = Atoms(
+        "CO",
+        positions=[[0.2, 5.0, 7.5], [9.05, 5.0, 7.5]],
+        cell=box,
+        pbc=(True, True, False),
+    )
+    for pass_cell in (True, False):
+        rb = (
+            FixRigidBody([0, 1], dimer.positions, cell=box, pbc=dimer.pbc)
+            if pass_cell
+            else FixRigidBody([0, 1], dimer.positions)
+        )
+        proposed = dimer.positions.copy()
+        proposed[0, 0] += 0.05
+        proposed[1, 0] -= 0.05
+        rb.adjust_positions(dimer, proposed)
+        assert np.max(np.abs(proposed - dimer.positions)) < 0.2
+        mic_d = float(
+            np.linalg.norm(
+                displacements_mic(proposed[1] - proposed[0], box, dimer.pbc)
+            )
+        )
+        assert mic_d == pytest.approx(1.15, abs=1e-12)
+        forces = np.array([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], dtype=float)
+        rb.adjust_forces(dimer, forces)
+        np.testing.assert_allclose(
+            forces, [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], atol=1e-12
+        )
+
+
+def test_strain_filter_monomer_cache_native_parity_and_mie_validation() -> None:
+    """Strain filter caches monomers, matches native ArrayFF, validates Mie."""
+    from ase.build import fcc111, molecule
+
+    from adsorption import AdsorbateStrainFilter
+    from adsorption.filters.strain import _fallback_adsorbate_strain_energy
+
+    slab = fcc111("Cu", size=(2, 2, 2), vacuum=8.0)
+    slab.pbc = (True, True, False)
+    co = molecule("CO")
+    n_sub = len(slab)
+    a = slab.copy()
+    m1 = co.copy()
+    m1.translate(slab.positions[-1] + np.array([0.0, 0.0, 2.0]))
+    m2 = co.copy()
+    m2.rotate(45.0, "z")
+    m2.translate(slab.positions[-2] + np.array([0.0, 0.0, 2.1]))
+    a += m1
+    a += m2
+    groups = (
+        tuple(range(n_sub, n_sub + 2)),
+        tuple(range(n_sub + 2, n_sub + 4)),
+    )
+    trial = Trial(
+        atoms=a,
+        index=1,
+        n_total=1,
+        meta={
+            "n_substrate": n_sub,
+            "n_clean_substrate": n_sub,
+            "adsorbate_groups": groups,
+        },
+    )
+    flt = AdsorbateStrainFilter(max_strain=5.0, model="power_repulsion")
+    v1 = flt.evaluate(trial)
+    assert len(flt._monomer_cache) == 1
+    mask = np.zeros(len(a), dtype=bool)
+    mask[n_sub:] = True
+    ref_e = _fallback_adsorbate_strain_energy(
+        a, mask, flt.potential, adsorbate_groups=groups
+    )
+    assert v1.value == pytest.approx(ref_e, abs=1e-12)
+
+    with pytest.raises(ValueError, match="exponent > m_exponent"):
+        AdsorbateStrainFilter(model="mie", exponent=4.0, m_exponent=6.0)
+
+
+def test_lj_exact_overlap_reports_plus_inf() -> None:
+    """Exact r == 0 overlap yields +inf energy in RigidSubstrateLJ."""
+    import math
+
+    from ase import Atoms
+    from ase.build import fcc111
+
+    from adsorption.filters.lennardjones import RigidSubstrateLJ
+
+    slab = fcc111("Cu", size=(3, 3, 3), vacuum=8.0)
+    overlap = slab.copy() + Atoms("O", positions=[slab.positions[-1].copy()])
+    e_ov, _ = RigidSubstrateLJ().energy_forces(overlap, len(slab))
+    assert math.isinf(e_ov) and e_ov > 0.0

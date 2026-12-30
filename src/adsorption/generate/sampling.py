@@ -299,6 +299,8 @@ class Sampling:
         d_mode: DistanceMode = DEFAULT_D_MODE,
         d_min: float | None = DEFAULT_D_MIN,
         d_max: float = DEFAULT_D_MAX,
+        d_min_radius_scale: float = DEFAULT_D_MIN_RADIUS_SCALE,
+        d_max_radius_scale: float = DEFAULT_D_MAX_RADIUS_SCALE,
         d_step: float | None = None,
         d_floor: float = DEFAULT_D_FLOOR,
         d_pad: float = DEFAULT_D_PAD,
@@ -318,6 +320,8 @@ class Sampling:
             d_mode=d_mode,
             d_min=d_min,
             d_max=d_max,
+            d_min_radius_scale=d_min_radius_scale,
+            d_max_radius_scale=d_max_radius_scale,
             d_step=d_step,
             d_floor=d_floor,
             d_pad=d_pad,
@@ -423,10 +427,15 @@ class Sampling:
             normal = np.asarray(site.normal, dtype=float)
             keep = points @ normal > 0.0
             if not np.any(keep):
-                raise ValueError(
-                    "No direction of the grid lies in the outward hemisphere."
-                )
-            points, indices = points[keep], indices[keep]
+                if not self.include_normal:
+                    raise ValueError(
+                        "No direction of the grid lies in the outward "
+                        "hemisphere."
+                    )
+                points = np.empty((0, 3), dtype=float)
+                indices = np.empty(0, dtype=int)
+            else:
+                points, indices = points[keep], indices[keep]
         if self.include_normal:
             if site is None:
                 raise ValueError(
@@ -435,8 +444,12 @@ class Sampling:
                 )
             normal = np.asarray(site.normal, dtype=float)
             normal = normal / float(np.linalg.norm(normal))
-            if not np.any(points @ normal > 1.0 - 5e-7):
-                points = np.vstack((normal[None, :], points))
+            if len(points) == 0 or not np.any(points @ normal > 1.0 - 5e-7):
+                points = (
+                    normal[None, :]
+                    if len(points) == 0
+                    else np.vstack((normal[None, :], points))
+                )
                 indices = np.concatenate((np.array([-1], dtype=int), indices))
         return points, indices
 
@@ -482,9 +495,9 @@ class Sampling:
             float(self.d_min_radius_scale) != 0.0
             or float(self.d_max_radius_scale) != 0.0
         ):
-            center = np.asarray(rigid.atoms.get_center_of_mass(), dtype=float)
-            offsets = np.asarray(rigid.atoms.positions, dtype=float) - center
-            radius = float(np.linalg.norm(offsets, axis=1).max())
+            radius = adsorbate_radius(
+                rigid.atoms, anchor=rigid.anchor.position
+            )
             d_min += float(self.d_min_radius_scale) * radius
             d_max += float(self.d_max_radius_scale) * radius
         if d_max < d_min:
@@ -503,8 +516,11 @@ class Sampling:
         return distance_array(d_min, d_max, n=int(self.n_d))
 
     def _adaptive_hi(self, rigid: RigidAdsorbate) -> float:
-        """Return the adaptive upper end point ``rho_c + d_pad``."""
-        return adsorbate_radius(rigid.atoms) + float(self.d_pad)
+        """Return the adaptive upper end point ``rho_anchor + d_pad``."""
+        return (
+            adsorbate_radius(rigid.atoms, anchor=rigid.anchor.position)
+            + float(self.d_pad)
+        )
 
     def bind(
         self,

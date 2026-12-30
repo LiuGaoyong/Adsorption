@@ -11,7 +11,7 @@ multi-core site.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from ase import Atoms
@@ -77,6 +77,9 @@ class SiteGeometry:
     scale: float = 1.2
     skin: float = 1.0
     delta_nbr: float = DELTA_NBR
+    _normal_cache: np.ndarray | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         """Validate the shapes and the scalar parameters."""
@@ -167,8 +170,11 @@ class SiteGeometry:
 
         Raises:
             ValueError: If the local environment is centrosymmetric about the
-                site centre, so that no outward direction exists.
+                site centre and no unique 2D sheet normal exists.
         """
+        cached = self._normal_cache
+        if cached is not None:
+            return cached.copy()
         center = np.asarray(self.center, dtype=float)
         core_pos = np.asarray(self.core_positions, dtype=float)
         nbr_pos = np.asarray(self.neighbor_positions, dtype=float)
@@ -218,11 +224,46 @@ class SiteGeometry:
         vector = -offsets.mean(axis=0)
         norm = float(np.linalg.norm(vector))
         if norm < 1e-6:
+            # 2D centrosymmetric monolayer (e.g. graphene): use the unit
+            # vector perpendicular to the two periodic lattice vectors.
+            if (
+                self.cell is not None
+                and self.pbc is not None
+                and int(np.sum(np.asarray(self.pbc, dtype=bool))) >= 2
+            ):
+                pbc_b = np.asarray(self.pbc, dtype=bool)
+                cell_arr = np.asarray(self.cell, dtype=float)
+                sheet_n: np.ndarray | None = None
+                if int(np.sum(pbc_b)) == 2:
+                    p_vecs = cell_arr[pbc_b]
+                    cand = np.cross(p_vecs[0], p_vecs[1])
+                    s_norm = float(np.linalg.norm(cand))
+                    if s_norm > 1e-12:
+                        sheet_n = cand / s_norm
+                else:
+                    # pbc=TTT 2D monolayer with vacuum: normal from SVD of the
+                    # coplanar core+shell cloud when strictly planar.
+                    centered = offsets - offsets.mean(axis=0)
+                    _, sv, vt = np.linalg.svd(centered, full_matrices=False)
+                    if len(sv) >= 3 and sv[0] > 1e-6 and sv[2] < 1e-4 * sv[0]:
+                        sheet_n = vt[2] / max(
+                            float(np.linalg.norm(vt[2])), 1e-12
+                        )
+                if sheet_n is not None:
+                    if abs(float(sheet_n[2])) > 1e-9:
+                        if sheet_n[2] < 0.0:
+                            sheet_n = -sheet_n
+                    elif sheet_n[int(np.argmax(np.abs(sheet_n)))] < 0.0:
+                        sheet_n = -sheet_n
+                    object.__setattr__(self, "_normal_cache", sheet_n)
+                    return sheet_n.copy()
             raise ValueError(
                 "The site has no outward normal: its core and shell are "
                 "centrosymmetric about the centre."
             )
-        return vector / norm
+        unit = vector / norm
+        object.__setattr__(self, "_normal_cache", unit)
+        return unit.copy()
 
 
 def build_site(
@@ -235,6 +276,8 @@ def build_site(
     skin: float | None = None,
     delta_nbr: float = DELTA_NBR,
     max_core_size: int | None = MAX_CORE_SIZE,
+    center_hint: np.ndarray | Sequence[float] | None = None,
+    n_clean_substrate: int | None = None,
 ) -> SiteGeometry:
     """Build the geometry of one adsorption site.
 
@@ -253,6 +296,13 @@ def build_site(
         delta_nbr: Neighbour-detection tolerance in Angstrom.
         max_core_size: Upper cap on ``|C_s|``, or ``None`` for arbitrary finite
             core size.
+        center_hint: Optional Cartesian hint selecting a specific periodic
+            image realization of a multi-atom core (e.g. ``fcc`` vs ``hcp`` on
+            small supercells).
+        n_clean_substrate: Optional clean-substrate atom count used to exclude
+            pre-adsorbed atoms from the first-neighbour shell. When ``None``,
+            falls back to ``atoms.info["n_clean_substrate"]`` or
+            ``atoms.info["n_substrate"]`` when present.
 
     Returns:
         SiteGeometry: The site geometry.
@@ -283,6 +333,21 @@ def build_site(
             delta_nbr=delta_nbr,
             origin=origin,
         )
+        info_n = (
+            n_clean_substrate
+            if n_clean_substrate is not None
+            else atoms.info.get(
+                "n_clean_substrate", atoms.info.get("n_substrate")
+            )
+        )
+        if (
+            isinstance(info_n, (int, np.integer))
+            and 0 < int(info_n) < len(atoms)
+            and bool(np.all(core_array < int(info_n)))
+        ):
+            sub_only = neighbor_array[neighbor_array < int(info_n)]
+            if sub_only.size > 0:
+                neighbor_array = sub_only
     else:
         neighbor_array = np.unique(np.asarray(neighbors, dtype=int))
         neighbor_array = np.setdiff1d(neighbor_array, core_array)
@@ -298,7 +363,7 @@ def build_site(
 
     cell = np.asarray(atoms.cell.array, dtype=float)
     pbc = np.asarray(atoms.pbc, dtype=bool)
-    if not np.any(pbc) or abs(np.linalg.det(cell)) < 1e-12:
+    if not is_periodic(cell, pbc):
         cell_arg, pbc_arg = None, None
     else:
         cell_arg, pbc_arg = cell, pbc
@@ -307,7 +372,12 @@ def build_site(
     neighbor_positions = np.asarray(
         atoms.positions[neighbor_array], dtype=float
     )
-    center = mean_mic(core_positions, cell_arg, pbc_arg)
+    hint_arr = (
+        None
+        if center_hint is None
+        else np.asarray(center_hint, dtype=float).reshape(3)
+    )
+    center = mean_mic(core_positions, cell_arg, pbc_arg, center_hint=hint_arr)
 
     return SiteGeometry(
         core_indices=core_array,

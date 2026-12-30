@@ -381,8 +381,23 @@ def test_multiprocessing_shared_pool_matches_serial(tmp_path: Path) -> None:
 
 
 def test_covering_radius_ladder_and_bijective_d_step() -> None:
-    """L1-L5 ladder is monotonic and Sampling(d_step=...) stays bijective."""
+    """L1-L5 ladder matches exact covering radii and stays bijective."""
+    import adsorption
+
+    assert isinstance(adsorption.__version__, str)
+    assert len(adsorption.__version__) > 0
+
+    expected = {
+        "L1": (7, 71, 58.6),
+        "L2": (12, 141, 45.1),
+        "L3": (25, 438, 31.3),
+        "L4": (50, 1116, 22.2),
+        "L5": (100, 3200, 15.6),
+    }
     levels = ("L1", "L2", "L3", "L4", "L5")
+    for lvl in levels:
+        rung = ladder_rung(lvl)
+        assert (rung.n_oa, rung.n_rot, rung.theta_cov_deg) == expected[lvl]
     thetas = [ladder_rung(lvl).theta_cov_deg for lvl in levels]
     n_oas = [ladder_rung(lvl).n_oa for lvl in levels]
     n_rots = [ladder_rung(lvl).n_rot for lvl in levels]

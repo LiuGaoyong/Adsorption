@@ -147,9 +147,20 @@ def find_sites_pymatgen(
         )
         dists = np.linalg.norm(mic_diff, axis=-1)
         for row_idx, (_, _, k) in enumerate(raw_sites):
-            if k is not None:
-                order = np.argsort(dists[row_idx])[:k]
-                indices_list[row_idx] = surface[order]
+            if k is None:
+                continue
+            row_d = dists[row_idx]
+            order = np.argsort(row_d)
+            if k >= 2 and len(order) >= k:
+                # Include all equidistant nearest surface atoms so 4-fold
+                # hollows (which pymatgen labels as diagonal "bridge" or
+                # "hollow" sites on fcc(100)) retain all 4 core atoms.
+                d_min = float(row_d[order[0]])
+                equidistant = order[row_d[order] <= d_min + 0.15]
+                chosen = equidistant if len(equidistant) >= k else order[:k]
+                indices_list[row_idx] = surface[chosen]
+            else:
+                indices_list[row_idx] = surface[order[:k]]
     return [
         AdsorptionSite(kind, pos, idxs, normal)
         for (kind, pos, _), idxs in zip(raw_sites, indices_list, strict=True)
@@ -251,13 +262,30 @@ class PymatgenSites(SiteSource):
             positions=self.positions,
             no_obtuse_hollow=bool(self.no_obtuse_hollow),
         )
-        cores = [
-            tuple(int(i) for i in site.indices)
-            for site in found
-            if len(site.indices) > 0
-        ]
-        selected = self.selection.apply(cores)
-        if not selected:
+        cell = np.asarray(substrate.cell.array, dtype=float)
+        pbc = np.asarray(substrate.pbc, dtype=bool)
+        entries: list[tuple[tuple[int, ...], np.ndarray]] = []
+        for site in found:
+            if len(site.indices) == 0:
+                continue
+            core = tuple(sorted(int(i) for i in site.indices))
+            pos = np.asarray(site.position, dtype=float).reshape(3)
+            # Keep distinct periodic realizations of identical core tuples
+            # (e.g. fcc vs hcp hollows on a 2x2 close-packed slab).
+            is_dup = any(
+                prev_core == core
+                and float(
+                    np.linalg.norm(displacements_mic(pos - prev_pos, cell, pbc))
+                )
+                <= 1e-3
+                for prev_core, prev_pos in entries
+            )
+            if not is_dup:
+                entries.append((core, pos))
+        entries = self.selection.apply_entries(
+            entries, core_fn=lambda item: item[0]
+        )
+        if not entries:
             raise ValueError("SiteSelection removed every pymatgen site.")
         specs = tuple(
             SiteSpec(
@@ -266,10 +294,12 @@ class PymatgenSites(SiteSource):
                     core,
                     scale=self.scale,
                     skin=self.skin,
+                    max_core_size=max(4, len(core)),
+                    center_hint=pos,
                 ),
                 sampling=self.sampling,
             )
-            for core in selected
+            for core, pos in entries
         )
         return ResolvedSites(specs, policy=dict(self.signature()))
 
@@ -301,12 +331,29 @@ class AcatSites(SiteSource):
         found = find_sites_acat(
             substrate, kind=self.kind, surface=self.surface
         )
-        cores = [
-            tuple(int(i) for i in site.indices)
-            for site in found
-            if len(site.indices) > 0
-        ]
-        selected = self.selection.apply(cores)
+        cell = np.asarray(substrate.cell.array, dtype=float)
+        pbc = np.asarray(substrate.pbc, dtype=bool)
+        entries: list[tuple[tuple[int, ...], np.ndarray]] = []
+        for site in found:
+            if len(site.indices) == 0:
+                continue
+            core = tuple(sorted(int(i) for i in site.indices))
+            pos = np.asarray(site.position, dtype=float).reshape(3)
+            # Keep distinct periodic realizations of identical core tuples
+            # (e.g. fcc vs hcp hollows on a 2x2 close-packed slab).
+            is_dup = any(
+                prev_core == core
+                and float(
+                    np.linalg.norm(displacements_mic(pos - prev_pos, cell, pbc))
+                )
+                <= 1e-3
+                for prev_core, prev_pos in entries
+            )
+            if not is_dup:
+                entries.append((core, pos))
+        selected = self.selection.apply_entries(
+            entries, core_fn=lambda item: item[0]
+        )
         if not selected:
             raise ValueError("SiteSelection removed every acat site.")
         specs = tuple(
@@ -316,10 +363,12 @@ class AcatSites(SiteSource):
                     core,
                     scale=self.scale,
                     skin=self.skin,
+                    max_core_size=max(4, len(core)),
+                    center_hint=pos,
                 ),
                 sampling=self.sampling,
             )
-            for core in selected
+            for core, pos in selected
         )
         return ResolvedSites(specs, policy=dict(self.signature()))
 

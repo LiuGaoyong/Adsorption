@@ -9,6 +9,7 @@ semantics.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal, overload
 
 import numpy as np
@@ -24,30 +25,69 @@ __all__ = [
     "displacements_mic",
     "is_periodic",
     "lattice_shifts",
+    "unwrap_mst",
     "wrap_positions_periodic",
 ]
 
 
+def _completed_cell(cell: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Return a full-rank (3, 3) cell preserving all periodic rows."""
+    c = np.asarray(cell, dtype=float)
+    if abs(float(np.linalg.det(c))) >= 1e-12:
+        return c
+    out = c.copy()
+    p_idx = np.flatnonzero(mask)
+    np_idx = np.flatnonzero(~mask)
+    basis: list[np.ndarray] = [out[i] for i in p_idx]
+    for ax in np_idx:
+        if len(basis) == 2:
+            cand = np.cross(basis[0], basis[1])
+            norm = float(np.linalg.norm(cand))
+            vec = cand / norm if norm > 1e-12 else np.array([0.0, 0.0, 1.0])
+        else:
+            ref = basis[0] / max(float(np.linalg.norm(basis[0])), 1e-12)
+            # Pick a Cartesian axis least parallel to ref, then orthogonalize.
+            best_e = np.eye(3)[int(np.argmin(np.abs(ref)))]
+            vec = best_e - float(np.dot(best_e, ref)) * ref
+            vec = vec / max(float(np.linalg.norm(vec)), 1e-12)
+        out[ax] = vec
+        basis.append(vec)
+    return out
+
+
 def is_periodic(cell: np.ndarray | None, pbc: np.ndarray | None = None) -> bool:
     """Return whether a cell supports minimum-image distances.
+
+    Checks full rank of the periodic sub-basis so 2D slabs and 1D wires with
+    zero non-periodic vacuum vectors remain periodic along their periodic axes.
 
     Args:
         cell: A ``(3, 3)`` cell matrix or ``None``.
         pbc: Optional ``(3,)`` boolean periodic-axis mask.
 
     Returns:
-        bool: True when the cell is non-singular and some axis is periodic.
+        bool: True when at least one axis is periodic and the periodic
+        sub-basis has full row rank.
     """
     if cell is None:
         return False
     c = np.asarray(cell, dtype=float)
     if c.shape != (3, 3):
         raise ValueError(f"The cell must be (3, 3), got {c.shape}.")
-    if abs(np.linalg.det(c)) < 1e-12:
+    mask = (
+        np.ones(3, dtype=bool)
+        if pbc is None
+        else np.asarray(pbc, dtype=bool)
+    )
+    if mask.shape != (3,):
+        raise ValueError(f"pbc must be (3,), got {mask.shape}.")
+    n_pbc = int(mask.sum())
+    if n_pbc == 0:
         return False
-    if pbc is None:
-        return True
-    return bool(np.any(pbc))
+    if n_pbc == 3:
+        return abs(float(np.linalg.det(c))) >= 1e-12
+    sub = c[mask]
+    return int(np.linalg.matrix_rank(sub, tol=1e-12)) == n_pbc
 
 
 def displacements_mic(
@@ -71,10 +111,16 @@ def displacements_mic(
         raise ValueError(f"The last axis must be 3, got {v.shape}.")
     if not is_periodic(cell, pbc):
         return v.copy()
-    mask = None if pbc is None else np.asarray(pbc, dtype=bool)
-    if mask is not None and mask.shape != (3,):
+    assert cell is not None
+    mask = (
+        np.ones(3, dtype=bool)
+        if pbc is None
+        else np.asarray(pbc, dtype=bool)
+    )
+    if mask.shape != (3,):
         raise ValueError(f"pbc must be (3,), got {mask.shape}.")
-    return _arrayff_displacements_mic(v, cell, mask)
+    work_cell = _completed_cell(np.asarray(cell, dtype=float), mask)
+    return _arrayff_displacements_mic(v, work_cell, mask)
 
 
 def lattice_shifts(
@@ -102,9 +148,13 @@ def lattice_shifts(
         if pbc is None
         else np.asarray(pbc, dtype=bool)
     )
-    if not mask.any() or abs(float(np.linalg.det(matrix))) <= 1e-12:
+    if not is_periodic(matrix, mask):
         return np.zeros((1, 3), dtype=float)
-    return cartesian_lattice_shifts(matrix, mask, float(reach), inverse=inverse)
+    work_cell = _completed_cell(matrix, mask)
+    work_inv = inverse if work_cell is matrix else None
+    return cartesian_lattice_shifts(
+        work_cell, mask, float(reach), inverse=work_inv
+    )
 
 
 class PeriodicImageTree:
@@ -144,14 +194,15 @@ class PeriodicImageTree:
             )
         else:
             assert cell is not None
-            self.cell = np.asarray(cell, dtype=float)
-            self.inverse = np.linalg.inv(self.cell)
+            raw_cell = np.asarray(cell, dtype=float)
             mask = (
                 np.ones(3, dtype=bool)
                 if pbc is None
                 else np.asarray(pbc, dtype=bool)
             )
-            self.axes = mask & self.cell.any(1)
+            self.axes = mask & raw_cell.any(1)
+            self.cell = _completed_cell(raw_cell, self.axes)
+            self.inverse = np.linalg.inv(self.cell)
             self.shifts = lattice_shifts(
                 self.cell, self.axes, self.cutoff, inverse=self.inverse
             )
@@ -234,7 +285,7 @@ class PeriodicImageTree:
         q_pts = self._query_points(p1_arr, wrapped=wrapped)
         n_tree = len(self.owner)
         ub = (
-            min(self.cutoff, max_r + 1e-12)
+            min(self.cutoff + 1e-9, max_r + 1e-12)
             if self.periodic
             else max_r + 1e-12
         )
@@ -278,7 +329,7 @@ class PeriodicImageTree:
                 f"points must have shape (m, 3) or (3,); got {p1_raw.shape}."
             )
         m = len(p1_arr)
-        bound = self.cutoff if self.periodic else np.inf
+        bound = self.cutoff + 1e-12 if self.periodic else np.inf
         if m == 0 or self.n == 0 or self.tree is None:
             if k_int == 1:
                 d_out = np.full(m, np.inf, dtype=float)
@@ -317,30 +368,45 @@ class PeriodicImageTree:
                 return np.asarray(dists_arr[0]), np.asarray(mapped[0])
             return dists_arr, mapped
 
-        k_probe = min(n_tree, max(k_int * 4, k_int + 8))
-        dists_raw, raw_idx = self.tree.query(
-            q_pts, k=k_probe, distance_upper_bound=bound
-        )
-        dists_2d = np.asarray(dists_raw, dtype=float).reshape(m, k_probe)
-        idx_2d = np.asarray(raw_idx, dtype=np.intp).reshape(m, k_probe)
         d_out = np.full((m, k_int), np.inf, dtype=float)
         i_out = np.full((m, k_int), -1, dtype=np.intp)
-        for row in range(m):
-            seen: set[int] = set()
-            filled = 0
-            for col in range(k_probe):
-                ridx = int(idx_2d[row, col])
-                if ridx >= n_tree:
-                    break
-                orig_j = int(self.owner[ridx])
-                if orig_j in seen:
-                    continue
-                seen.add(orig_j)
-                d_out[row, filled] = float(dists_2d[row, col])
-                i_out[row, filled] = orig_j
-                filled += 1
-                if filled == k_int:
-                    break
+        k_probe = min(n_tree, max(k_int * 4, k_int + 8))
+        pending = np.arange(m, dtype=np.intp)
+        while pending.size > 0:
+            dists_raw, raw_idx = self.tree.query(
+                q_pts[pending], k=k_probe, distance_upper_bound=bound
+            )
+            dists_2d = np.asarray(dists_raw, dtype=float).reshape(
+                pending.size, k_probe
+            )
+            idx_2d = np.asarray(raw_idx, dtype=np.intp).reshape(
+                pending.size, k_probe
+            )
+            retry: list[int] = []
+            for local_r, row in enumerate(pending.tolist()):
+                seen: set[int] = set()
+                filled = 0
+                exhausted = False
+                for col in range(k_probe):
+                    ridx = int(idx_2d[local_r, col])
+                    if ridx >= n_tree:
+                        exhausted = True
+                        break
+                    orig_j = int(self.owner[ridx])
+                    if orig_j in seen:
+                        continue
+                    seen.add(orig_j)
+                    d_out[row, filled] = float(dists_2d[local_r, col])
+                    i_out[row, filled] = orig_j
+                    filled += 1
+                    if filled == k_int:
+                        break
+                if filled < k_int and not exhausted and k_probe < n_tree:
+                    retry.append(row)
+            if not retry:
+                break
+            pending = np.asarray(retry, dtype=np.intp)
+            k_probe = min(n_tree, k_probe * 2)
         if single:
             return d_out[0], i_out[0]
         return d_out, i_out
@@ -396,3 +462,89 @@ class PeriodicImageTree:
         if return_vectors:
             return owner_i, ads_i, distance, delta
         return owner_i, ads_i, distance
+
+
+def unwrap_mst(
+    positions: np.ndarray,
+    cell: np.ndarray | None,
+    pbc: Sequence[bool] | np.ndarray | None = None,
+    *,
+    contiguous_tol: float | None = None,
+) -> np.ndarray:
+    """MIC-unwrap a molecule along its ``O(m^2)`` Prim minimum spanning tree.
+
+    Args:
+        positions: Cartesian coordinates, shape ``(m, 3)``.
+        cell: Optional ``(3, 3)`` periodic cell matrix.
+        pbc: Optional ``(3,)`` periodic-axis mask.
+        contiguous_tol: Optional raw-distance threshold (Angstrom). When set
+            and the raw Euclidean Prim MST has maximum edge
+            ``<= contiguous_tol``, the input coordinates are returned
+            unchanged (as a copy) so intact molecules wider than half a tiny
+            cell are never re-wrapped.
+
+    Returns:
+        np.ndarray: Unwrapped coordinate copy, shape ``(m, 3)``.
+    """
+    pos = np.asarray(positions, dtype=float)
+    m = len(pos)
+    if m <= 1 or not is_periodic(cell, pbc):
+        return pos.copy()
+    pbc_arr = (
+        np.ones(3, dtype=bool)
+        if pbc is None
+        else np.asarray(pbc, dtype=bool)
+    )
+    if m == 2:
+        if (
+            contiguous_tol is not None
+            and float(np.linalg.norm(pos[1] - pos[0])) <= contiguous_tol
+        ):
+            return pos.copy()
+        out = pos.copy()
+        out[1] = out[0] + displacements_mic(pos[1] - pos[0], cell, pbc_arr)
+        return out
+    if contiguous_tol is not None:
+        raw_diff = pos[None, :, :] - pos[:, None, :]
+        raw_dists = np.linalg.norm(raw_diff, axis=-1)
+        visited_r = np.zeros(m, dtype=bool)
+        visited_r[0] = True
+        best_r = raw_dists[0].copy()
+        best_r[0] = np.inf
+        max_edge = 0.0
+        for _ in range(m - 1):
+            v = int(np.argmin(best_r))
+            edge = float(best_r[v])
+            if edge > max_edge:
+                max_edge = edge
+            if max_edge > contiguous_tol:
+                break
+            visited_r[v] = True
+            best_r[v] = np.inf
+            cand = raw_dists[v]
+            better = (~visited_r) & (cand < best_r)
+            best_r[better] = cand[better]
+        if max_edge <= contiguous_tol:
+            return pos.copy()
+    mic_diff = displacements_mic(
+        pos[None, :, :] - pos[:, None, :], cell, pbc_arr
+    )
+    dists = np.linalg.norm(mic_diff, axis=-1)
+    out = np.empty_like(pos)
+    out[0] = pos[0]
+    visited = np.zeros(m, dtype=bool)
+    visited[0] = True
+    best_d = dists[0].copy()
+    best_d[0] = np.inf
+    best_parent = np.zeros(m, dtype=int)
+    for _ in range(m - 1):
+        v = int(np.argmin(best_d))
+        u = int(best_parent[v])
+        out[v] = out[u] + mic_diff[u, v]
+        visited[v] = True
+        best_d[v] = np.inf
+        cand = dists[v]
+        better = (~visited) & (cand < best_d)
+        best_d[better] = cand[better]
+        best_parent[better] = v
+    return out

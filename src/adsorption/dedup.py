@@ -123,6 +123,7 @@ def local_bliss_key(
     detect_reconstruction: bool = False,
     reconstruction_disp_threshold: float = 0.5,
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     bonds: BondRule | Mapping[str, Any] | None = None,
@@ -161,6 +162,8 @@ def local_bliss_key(
         reconstruction_disp_threshold: Displacement threshold (Angstrom) for
             reconstruction detection.
         substrate_bonds: ``"reference"`` or ``"actual"`` substrate topology.
+        substrate_topology: Substrate edge inclusion mode (``"none"``,
+            ``"binding"``, or ``"shell"``).
         method: ``"bliss"`` (default), ``"nauty"``, or ``"wl"``.
         pair_overrides: Optional element-pair covalent cutoff overrides.
         bonds: Bond perception rule, as graphatoms' ``parse_bonds``.
@@ -200,6 +203,7 @@ def local_bliss_key(
         detect_reconstruction=detect_reconstruction,
         reconstruction_disp_threshold=reconstruction_disp_threshold,
         substrate_bonds=substrate_bonds,
+        substrate_topology=substrate_topology,
         pair_overrides=pair_overrides,
         method=method,
         parse_bonds=rule.to_parse_bonds(),
@@ -290,6 +294,18 @@ class TrialDeduplicator:
         self.key = key
         self._seen: set[str] = set()
         self.n_duplicates = 0
+
+    def deferred(self) -> BasinDeduplicator:
+        """Return a shallow copy that computes keys without local pruning.
+
+        Used by parallel workers so a tail deduplicator runs authoritatively
+        in the single-writer driver process, guaranteeing serial parity.
+        """
+        import copy  # noqa: PLC0415
+
+        clone = copy.copy(self)
+        clone._defer_dedup = True
+        return clone
 
     @property
     def n_seen(self) -> int:
@@ -408,6 +424,7 @@ class BasinDeduplicator:
         distinguish_inter_adsorbate_hbond: bool = False,
         detect_reconstruction: bool = False,
         substrate_bonds: Literal["reference", "actual"] = "reference",
+        substrate_topology: Literal["none", "binding", "shell"] = "none",
         distance_mode: Literal["star", "edge"] = "star",
         bliss_method: Literal["bliss", "bliss_sparse", "nauty"] = "bliss",
         local_method: Literal["bliss", "nauty", "wl"] = "bliss",
@@ -445,6 +462,8 @@ class BasinDeduplicator:
                 ``reference_substrate`` when ``method="local_bliss"``.
             substrate_bonds: ``"reference"`` or ``"actual"`` substrate topology
                 for ``method="local_bliss"``.
+            substrate_topology: Substrate edge inclusion mode (``"none"``,
+                ``"binding"``, or ``"shell"``) for ``method="local_bliss"``.
             distance_mode: ``"star"`` (default) or ``"edge"`` distance mode for
                 ``method="bliss"``.
             bliss_method: ``"bliss"``, ``"bliss_sparse"``, or ``"nauty"``
@@ -516,6 +535,14 @@ class BasinDeduplicator:
         )
         self.detect_reconstruction = bool(detect_reconstruction)
         self.substrate_bonds: Literal["reference", "actual"] = substrate_bonds
+        if substrate_topology not in ("none", "binding", "shell"):
+            raise ValueError(
+                "substrate_topology must be 'none', 'binding', or 'shell', "
+                f"got {substrate_topology!r}."
+            )
+        self.substrate_topology: Literal["none", "binding", "shell"] = (
+            substrate_topology
+        )
         self.distance_mode: Literal["star", "edge"] = distance_mode
         self.bliss_method: Literal["bliss", "bliss_sparse", "nauty"] = (
             bliss_method
@@ -525,6 +552,19 @@ class BasinDeduplicator:
         self._basins: dict[str, list[float]] = {}
         self._fingerprints: dict[str, list[np.ndarray | None]] = {}
         self.n_duplicates = 0
+        self._defer_dedup = False
+
+    def deferred(self) -> BasinDeduplicator:
+        """Return a shallow copy that computes keys without local pruning.
+
+        Used by parallel workers so a tail deduplicator runs authoritatively
+        in the single-writer driver process, guaranteeing serial parity.
+        """
+        import copy  # noqa: PLC0415
+
+        clone = copy.copy(self)
+        clone._defer_dedup = True
+        return clone
 
     @property
     def n_seen(self) -> int:
@@ -593,6 +633,7 @@ class BasinDeduplicator:
                 ),
                 detect_reconstruction=self.detect_reconstruction,
                 substrate_bonds=self.substrate_bonds,
+                substrate_topology=self.substrate_topology,
                 method=self.local_method,
                 pair_overrides=self.pair_overrides,
                 bonds=self.bonds,
@@ -705,7 +746,10 @@ class BasinDeduplicator:
             n_sub = self._resolve_n_substrate(atoms, trial)
             if n_sub is not None and 0 < n_sub < len(atoms):
                 fp = fingerprint(atoms, n_sub)
-        if self.is_duplicate(key, energy, fingerprint_vec=fp):
+        if (
+            not getattr(self, "_defer_dedup", False)
+            and self.is_duplicate(key, energy, fingerprint_vec=fp)
+        ):
             self.n_duplicates += 1
             return Verdict(False, energy, "duplicate", None)
         if isinstance(trial.meta, MutableMapping):
@@ -716,6 +760,7 @@ class BasinDeduplicator:
                     trial.meta[BASIN_FINGERPRINT_META_KEY] = fp.tolist()
             if energy is not None:
                 trial.meta["relaxed_energy"] = float(energy)
+                trial.meta["basin_energy"] = float(energy)
         return Verdict(True, energy, "unique", None)
 
     def accepts(self, trial: Trial) -> bool:
@@ -751,6 +796,8 @@ class BasinDeduplicator:
             extra["tau_f"] = self.tau_f
             if self.hbond_min_angle is not None:
                 extra["hbond_min_angle"] = self.hbond_min_angle
+            if self.substrate_topology != "none":
+                extra["substrate_topology"] = self.substrate_topology
             if self.pair_overrides:
                 extra["pair_overrides"] = {
                     f"{a},{b}": cut

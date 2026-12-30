@@ -116,20 +116,30 @@ def embed(mol: RDMol, seed: int) -> None:
         raise ValueError("RDKit could not embed the adsorbate.")
 
 
-def rotatable_bonds(mol: RDMol) -> list[tuple[int, int, int, int]]:
-    """Return the dihedral quadruples of the rotatable heavy-atom bonds.
+def rotatable_bonds(
+    mol: RDMol,
+    *,
+    include_polar_xh: bool = True,
+) -> list[tuple[int, int, int, int]]:
+    """Return the dihedral quadruples of the rotatable bonds.
 
     Exocyclic heavy-atom bonds are kept; bonds to terminal heavy atoms
     (rotating methyl groups) are excluded, matching RDKit's
-    ``CalcNumRotatableBonds``. The returned order is deterministic.
+    ``CalcNumRotatableBonds``. When ``include_polar_xh=True`` (default),
+    exocyclic single bonds to polar protic groups (``-OH``, ``-NH2``, ``-SH``)
+    are included as well so hydroxyl/amine/thiol torsions are sampled. The
+    returned order is deterministic.
 
     Args:
         mol: The RDKit molecule.
+        include_polar_xh: Include rotatable ``X-H`` polar single bonds
+            (``X in {N, O, S}``).
 
     Returns:
         list[tuple[int, int, int, int]]: The ``(c, a, b, d)`` quadruples.
     """
     from rdkit import Chem  # noqa: PLC0415
+    from rdkit.Chem import HybridizationType  # noqa: PLC0415
 
     pattern = Chem.MolFromSmarts(_ROTATABLE_SMARTS)
     matches = {
@@ -137,6 +147,7 @@ def rotatable_bonds(mol: RDMol) -> list[tuple[int, int, int, int]]:
         for match in mol.GetSubstructMatches(pattern)
     }
     rotors: list[tuple[int, int, int, int]] = []
+    covered_bonds: set[tuple[int, int]] = set()
     for first, second in sorted(matches):
         atom_first = mol.GetAtomWithIdx(first)
         atom_second = mol.GetAtomWithIdx(second)
@@ -152,6 +163,60 @@ def rotatable_bonds(mol: RDMol) -> list[tuple[int, int, int, int]]:
         )
         if left and right:
             rotors.append((left[0], first, second, right[0]))
+            covered_bonds.add((min(first, second), max(first, second)))
+
+    if include_polar_xh:
+        polar_z = {7, 8, 16}
+        for bond in mol.GetBonds():
+            if bond.IsInRing():
+                continue
+            if bond.GetBondType() != Chem.BondType.SINGLE:
+                continue
+            u = int(bond.GetBeginAtomIdx())
+            v = int(bond.GetEndAtomIdx())
+            bkey = (min(u, v), max(u, v))
+            if bkey in covered_bonds:
+                continue
+            au = mol.GetAtomWithIdx(u)
+            av = mol.GetAtomWithIdx(v)
+            if au.GetAtomicNum() <= 1 or av.GetAtomicNum() <= 1:
+                continue
+            for anchor_idx, polar_idx in ((u, v), (v, u)):
+                a_anc = mol.GetAtomWithIdx(anchor_idx)
+                a_pol = mol.GetAtomWithIdx(polar_idx)
+                if a_pol.GetAtomicNum() not in polar_z:
+                    continue
+                if a_anc.GetHybridization() == HybridizationType.SP:
+                    continue
+                pol_h = sorted(
+                    nbr.GetIdx()
+                    for nbr in a_pol.GetNeighbors()
+                    if nbr.GetIdx() != anchor_idx and nbr.GetAtomicNum() == 1
+                )
+                pol_heavy = [
+                    nbr.GetIdx()
+                    for nbr in a_pol.GetNeighbors()
+                    if nbr.GetIdx() != anchor_idx and nbr.GetAtomicNum() > 1
+                ]
+                if not pol_h or pol_heavy:
+                    continue
+                anc_heavy = sorted(
+                    nbr.GetIdx()
+                    for nbr in a_anc.GetNeighbors()
+                    if nbr.GetIdx() != polar_idx and nbr.GetAtomicNum() > 1
+                )
+                anc_any = sorted(
+                    nbr.GetIdx()
+                    for nbr in a_anc.GetNeighbors()
+                    if nbr.GetIdx() != polar_idx
+                )
+                left_c = anc_heavy[0] if anc_heavy else (
+                    anc_any[0] if anc_any else None
+                )
+                if left_c is not None:
+                    rotors.append((left_c, anchor_idx, polar_idx, pol_h[0]))
+                    covered_bonds.add(bkey)
+                    break
     return sorted(set(rotors))
 
 
@@ -284,32 +349,26 @@ def has_intramolecular_clash(
     from ase.data import covalent_radii  # noqa: PLC0415
 
     n = len(atoms)
-    if n < 4:
+    thr = float(scale)
+    if n < 4 or thr <= 0.0:
         return False
-    adj: list[set[int]] = [set() for _ in range(n)]
+    adj = np.zeros((n, n), dtype=bool)
     for bond in mol.GetBonds():
         u = int(bond.GetBeginAtomIdx())
         v = int(bond.GetEndAtomIdx())
-        adj[u].add(v)
-        adj[v].add(u)
-    excluded: set[tuple[int, int]] = set()
-    for u in range(n):
-        for v in adj[u]:
-            excluded.add((min(u, v), max(u, v)))
-            for w in adj[v]:
-                if w != u:
-                    excluded.add((min(u, w), max(u, w)))
+        adj[u, v] = True
+        adj[v, u] = True
+    # Exclude self (1-1), directly bonded (1-2), and geminal (1-3) pairs.
+    excl = np.eye(n, dtype=bool) | adj | (adj @ adj)
+    i_idx, j_idx = np.nonzero(np.triu(~excl, k=1))
+    if i_idx.size == 0:
+        return False
     pos = np.asarray(atoms.positions, dtype=float)
     radii = np.asarray(covalent_radii[atoms.numbers], dtype=float)
-    thr = float(scale)
-    for i in range(n):
-        for j in range(i + 1, n):
-            if (i, j) in excluded:
-                continue
-            d = float(np.linalg.norm(pos[j] - pos[i]))
-            if d < thr * (radii[i] + radii[j]):
-                return True
-    return False
+    diff = pos[j_idx] - pos[i_idx]
+    d2 = np.einsum("ij,ij->i", diff, diff)
+    limit = thr * (radii[i_idx] + radii[j_idx])
+    return bool(np.any(d2 < limit * limit))
 
 
 def prepare_source(
@@ -460,6 +519,8 @@ def rdkit_graph(
     adsorbate: Atoms,
     smiles: str | None,
     charge: int,
+    *,
+    include_polar_xh: bool = True,
 ) -> tuple[Any | None, int]:
     """Return an RDKit molecule and its rotatable-bond count.
 
@@ -467,13 +528,15 @@ def rdkit_graph(
         adsorbate: The ASE adsorbate structure.
         smiles: Optional SMILES source.
         charge: Total charge used by RDKit's bond perception.
+        include_polar_xh: Include rotatable ``X-H`` polar single bonds
+            (``X in {N, O, S}``) in the returned count.
 
     Returns:
         tuple[Any | None, int]: The molecule (or ``None``) and the count.
     """
     try:
         from rdkit import Chem
-        from rdkit.Chem import rdDetermineBonds, rdMolDescriptors
+        from rdkit.Chem import rdDetermineBonds
     except ImportError:
         return None, 0
 
@@ -490,5 +553,5 @@ def rdkit_graph(
             rdDetermineBonds.DetermineBonds(mol, charge=int(charge))
         except Exception:  # noqa: BLE001 - best-effort graph perception
             return None, 0
-    count = int(rdMolDescriptors.CalcNumRotatableBonds(mol))
+    count = len(rotatable_bonds(mol, include_polar_xh=bool(include_polar_xh)))
     return mol, count

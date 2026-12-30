@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import io
 import json
 import os
 import time
@@ -47,10 +48,14 @@ from adsorption._engines import (
     ray_available,
     resolve_engine,
 )
-from adsorption._json import to_jsonable
+from adsorption._json import (
+    coerce_adsorbate_groups,
+    encode_adsorbate_groups,
+    to_jsonable,
+)
 from adsorption.analysis.labels import LabelThresholds, label_structure
 from adsorption.analysis.recall import ENERGY_KEY
-from adsorption.geometry.mic import displacements_mic, is_periodic
+from adsorption.geometry.mic import displacements_mic, is_periodic, unwrap_mst
 from adsorption.relax.calculators import build_calculator, calculator_signature
 
 __all__ = [
@@ -339,18 +344,23 @@ def lj_prerelax(
     atoms: Atoms,
     n_substrate: int,
     settings: RelaxSettings,
+    *,
+    adsorbate_groups: Sequence[Sequence[int]] | str | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Move the adsorbate to its nearest Lennard-Jones minimum, in place.
 
-    MIC-unwraps the adsorbate before applying :class:`FixRigidBody` so
-    molecules straddling a periodic cell boundary preserve their exact
-    intramolecular geometry.
+    MIC-unwraps each adsorbate group via a minimum spanning tree before
+    applying one :class:`FixRigidBody` per group so molecules straddling a
+    periodic boundary preserve their exact internal geometry without welding
+    independent co-adsorbates into one rigid unit.
 
     Args:
         atoms: The placed structure, substrate atoms first. Its positions
             are replaced by the Lennard-Jones minimum.
         n_substrate: Number of substrate atoms.
         settings: The relaxation settings (``lj_fmax``, ``lj_max_steps``).
+        adsorbate_groups: Optional explicit atom-index groups for multiple
+            co-adsorbed molecules (sequence, ndarray, or JSON string).
 
     Returns:
         dict[str, Any]: ``lj_energy``, ``lj_steps``, ``lj_converged``,
@@ -364,17 +374,36 @@ def lj_prerelax(
     n_substrate = int(n_substrate)
     evaluator = _lj_rigid_evaluator()
     block = evaluator.block_for(atoms, n_substrate)
+    cell = np.asarray(atoms.cell.array, dtype=float)
+    pbc = np.asarray(atoms.pbc, dtype=bool)
     raw_ads_pos = np.asarray(atoms.positions[n_substrate:], dtype=float).copy()
-    if len(raw_ads_pos) > 1 and is_periodic(atoms.cell.array, atoms.pbc):
-        ref0 = raw_ads_pos[0]
-        raw_ads_pos = ref0 + displacements_mic(
-            raw_ads_pos - ref0, atoms.cell.array, atoms.pbc
-        )
+    parsed_groups = coerce_adsorbate_groups(adsorbate_groups)
+    local_groups: list[np.ndarray] = []
+    if parsed_groups is not None and len(parsed_groups) > 0:
+        for grp in parsed_groups:
+            loc = np.asarray(
+                [int(i) - n_substrate for i in grp if int(i) >= n_substrate],
+                dtype=int,
+            )
+            if loc.size > 0:
+                local_groups.append(loc)
+    if local_groups:
+        for loc in local_groups:
+            if loc.size > 1 and is_periodic(cell, pbc):
+                raw_ads_pos[loc] = unwrap_mst(raw_ads_pos[loc], cell, pbc)
+    elif len(raw_ads_pos) > 1 and is_periodic(cell, pbc):
+        raw_ads_pos = unwrap_mst(raw_ads_pos, cell, pbc)
     ads = Atoms(
         numbers=atoms.numbers[n_substrate:],
         positions=raw_ads_pos,
     )
-    if len(ads) > 1:
+    if local_groups:
+        ads.constraints = [
+            FixRigidBody(loc, ads.positions[loc])
+            for loc in local_groups
+            if len(loc) > 1
+        ]
+    elif len(ads) > 1:
         body = np.arange(len(ads))
         ads.constraints = [FixRigidBody(body, ads.positions)]
     calc = RigidSubstrateAdsorbateCalculator(evaluator, block)
@@ -408,7 +437,9 @@ def lj_prerelax(
     return {
         "lj_energy": energy,
         "lj_steps": lj_steps,
-        "lj_converged": bool(force <= float(settings.lj_fmax)),
+        "lj_converged": bool(
+            np.isfinite(energy) and force <= float(settings.lj_fmax)
+        ),
         "lj_seconds": time.perf_counter() - started,
         "lj_shift": float(np.linalg.norm(shift, axis=1).max()),
     }
@@ -419,6 +450,9 @@ def relax_structure(
     n_substrate: int,
     calculator: Any,
     settings: RelaxSettings,
+    *,
+    n_clean_substrate: int | None = None,
+    adsorbate_groups: Sequence[Sequence[int]] | None = None,
 ) -> tuple[Atoms, dict[str, Any]]:
     """Relax one structure and classify the result.
 
@@ -427,6 +461,10 @@ def relax_structure(
         n_substrate: Number of substrate atoms.
         calculator: An ASE calculator.
         settings: The relaxation settings.
+        n_clean_substrate: Optional clean-substrate atom count for
+            co-adsorption labeling (defaults to ``n_substrate``).
+        adsorbate_groups: Optional explicit co-adsorbate index groups for
+            per-molecule rigid LJ prerelaxation and co-adsorption labeling.
 
     Returns:
         tuple[Atoms, dict[str, Any]]: The relaxed structure (no calculator
@@ -434,8 +472,25 @@ def relax_structure(
     """
     work = atoms.copy()
     work.info = {}
+    eff_clean = (
+        int(n_substrate)
+        if n_clean_substrate is None
+        else int(n_clean_substrate)
+    )
+    eff_groups = coerce_adsorbate_groups(
+        adsorbate_groups
+        if adsorbate_groups is not None
+        else atoms.info.get("adsorbate_groups")
+    )
     prerelax = (
-        lj_prerelax(work, n_substrate, settings) if settings.lj_prerelax else {}
+        lj_prerelax(
+            work,
+            n_substrate,
+            settings,
+            adsorbate_groups=eff_groups,
+        )
+        if settings.lj_prerelax
+        else {}
     )
     fixed = fixed_substrate_indices(work, n_substrate, settings)
     work.constraints = [FixAtoms(indices=fixed)] if len(fixed) else []
@@ -445,7 +500,14 @@ def relax_structure(
     }
     record["n_fixed"] = int(len(fixed))
     record.update(
-        label_structure(atoms, work, int(n_substrate), settings.thresholds)
+        label_structure(
+            atoms,
+            work,
+            int(n_substrate),
+            settings.thresholds,
+            n_clean_substrate=eff_clean,
+            adsorbate_groups=eff_groups,
+        )
     )
     work.calc = None
     work.constraints = []
@@ -524,8 +586,21 @@ def _relax_frame(
         calculator = build_calculator(
             settings.calculator, settings.calculator_options
         )
+        raw_clean = atoms.info.get("n_clean_substrate")
+        n_clean = (
+            int(raw_clean)
+            if isinstance(raw_clean, (int, np.integer))
+            and 0 < int(raw_clean) <= int(n_substrate)
+            else None
+        )
+        groups = coerce_adsorbate_groups(atoms.info.get("adsorbate_groups"))
         relaxed, record = relax_structure(
-            atoms, n_substrate, calculator, settings
+            atoms,
+            n_substrate,
+            calculator,
+            settings,
+            n_clean_substrate=n_clean,
+            adsorbate_groups=groups,
         )
     except Exception as error:  # noqa: BLE001 - one frame must not stop a run
         relaxed = atoms.copy()
@@ -538,6 +613,13 @@ def _relax_frame(
         }
     record = {**provenance, "n_substrate": int(n_substrate), **record}
     info = dict(atoms.info)
+    if (
+        "adsorbate_groups" in info
+        and info["adsorbate_groups"] is not None
+    ):
+        info["adsorbate_groups"] = encode_adsorbate_groups(
+            info["adsorbate_groups"]
+        )
     info.update(
         {
             "n_substrate": int(n_substrate),
@@ -598,11 +680,10 @@ def _relax_reference_job(
         work.constraints = [FixAtoms(indices=fixed)] if len(fixed) else []
     else:
         # Isolated gas-phase reference must never see periodic self-images
-        # from a small substrate supercell.
+        # from a small substrate supercell; use Prim MST for chains > L/2.
         if len(work) > 1 and is_periodic(work.cell.array, work.pbc):
-            ref0 = work.positions[0].copy()
-            work.positions = ref0 + displacements_mic(
-                work.positions - ref0, work.cell.array, work.pbc
+            work.positions = unwrap_mst(
+                work.positions, work.cell.array, work.pbc
             )
         work.pbc = False
         work.set_cell(np.zeros((3, 3), dtype=float))
@@ -873,17 +954,37 @@ def _reference_plan(
     conformers: dict[tuple[str, str], Atoms] = {}
     for atoms in frames:
         size = _n_substrate(atoms, n_substrate)
-        substrate = atoms[:size]
+        raw_clean = atoms.info.get("n_clean_substrate")
+        clean_size = (
+            int(raw_clean)
+            if isinstance(raw_clean, (int, np.integer))
+            and not isinstance(raw_clean, bool)
+            and 0 < int(raw_clean) <= size
+            else size
+        )
+        substrate = atoms[:clean_size].copy()
         sub_key = _fragment_key(substrate)
         if sub_key not in substrates:
             substrates[sub_key] = substrate
-        molecule = atoms[size:]
-        conf_key = (
-            molecule.get_chemical_formula(),
-            str(atoms.info.get("conformer", 0)),
-        )
-        if conf_key not in conformers:
-            conformers[conf_key] = molecule
+        groups = coerce_adsorbate_groups(atoms.info.get("adsorbate_groups"))
+        non_empty = [grp for grp in groups if len(grp) > 0] if groups else []
+        if len(non_empty) >= 2:
+            for grp in non_empty:
+                mol_g = atoms[list(grp)].copy()
+                conf_key = (
+                    mol_g.get_chemical_formula(),
+                    f"frag-{_fragment_key(mol_g)[:8]}",
+                )
+                if conf_key not in conformers:
+                    conformers[conf_key] = mol_g
+        else:
+            molecule = atoms[size:].copy()
+            conf_key = (
+                molecule.get_chemical_formula(),
+                str(atoms.info.get("conformer", 0)),
+            )
+            if conf_key not in conformers:
+                conformers[conf_key] = molecule
     return substrates, conformers
 
 
@@ -981,33 +1082,108 @@ def _parallel_references_joblib(
 
 
 def _done_frames(path: Path) -> set[int]:
-    """Return the frame numbers already present in ``relax.jsonl``."""
+    """Return completed frame numbers in ``relax.jsonl``, healing torn tail."""
     done: set[int] = set()
     if not path.exists():
         return done
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            line = line.strip()
-            if line:
-                done.add(int(json.loads(line)["frame"]))
+    raw_lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    valid_lines: list[str] = []
+    truncated = False
+    for idx, raw in enumerate(raw_lines):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped)
+            done.add(int(rec["frame"]))
+            if not raw.endswith("\n"):
+                truncated = True
+            valid_lines.append(raw if raw.endswith("\n") else raw + "\n")
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            if idx == len(raw_lines) - 1:
+                truncated = True
+                break
+            raise
+    if truncated:
+        tmp = path.with_suffix(".jsonl.tmp")
+        tmp.write_text("".join(valid_lines), encoding="utf-8")
+        os.replace(tmp, path)
     return done
+
+
+def _read_extxyz_recoverable(path: Path) -> tuple[list[Atoms], bool]:
+    """Read valid extxyz frames up to a crash-truncated trailing frame."""
+    try:
+        loaded = read(str(path), index=":")
+        return (
+            [loaded] if isinstance(loaded, Atoms) else list(loaded)
+        ), False
+    except Exception:  # noqa: BLE001 - inspect whether corruption is at tail
+        pass
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines(
+        keepends=True
+    )
+    recovered: list[Atoms] = []
+    cursor = 0
+    total = len(lines)
+    corrupt_tail = False
+    while cursor < total:
+        while cursor < total and not lines[cursor].strip():
+            cursor += 1
+        if cursor >= total:
+            break
+        try:
+            n_atoms = int(lines[cursor].strip())
+        except ValueError as err:
+            has_later_frame = any(
+                lines[k].strip().isdigit() for k in range(cursor + 1, total)
+            )
+            if has_later_frame:
+                raise ValueError(
+                    f"Corrupt extxyz frame at line {cursor + 1} before end "
+                    f"of file in {path}."
+                ) from err
+            corrupt_tail = True
+            break
+        block_end = cursor + 2 + n_atoms
+        if n_atoms < 1 or block_end > total:
+            if n_atoms < 1 and any(
+                line.strip() for line in lines[cursor + 1 :]
+            ):
+                raise ValueError(
+                    f"Corrupt extxyz atom count at line {cursor + 1} before "
+                    f"end of file in {path}."
+                )
+            corrupt_tail = True
+            break
+        block_text = "".join(lines[cursor:block_end])
+        try:
+            frame = read(io.StringIO(block_text), format="extxyz")
+        except Exception as err:  # noqa: BLE001 - fail if before EOF
+            if any(line.strip() for line in lines[block_end:]):
+                raise ValueError(
+                    f"Corrupt extxyz frame at line {cursor + 1} before end "
+                    f"of file in {path}: {err}"
+                ) from err
+            corrupt_tail = True
+            break
+        if isinstance(frame, Atoms):
+            recovered.append(frame)
+        cursor = block_end
+    return recovered, corrupt_tail
 
 
 def _reconcile_resume_xyz(
     structures_path: Path,
     done: set[int],
 ) -> None:
-    """Deduplicate ``relaxed.xyz`` on resume so torn/duplicate frames vanish."""
+    """Deduplicate and salvage ``relaxed.xyz`` on resume after a crash."""
     if not structures_path.exists() or structures_path.stat().st_size == 0:
         return
-    try:
-        loaded = read(str(structures_path), index=":")
-        existing = [loaded] if isinstance(loaded, Atoms) else list(loaded)
-    except Exception:  # noqa: BLE001 - corrupt trailing frame on crash
-        existing = []
+    existing, was_corrupt = _read_extxyz_recoverable(structures_path)
     seen: set[int] = set()
     clean: list[Atoms] = []
-    needs_rewrite = False
+    needs_rewrite = was_corrupt
     for frame in existing:
         f_id = frame.info.get("frame")
         if f_id is None:
@@ -1026,6 +1202,19 @@ def _reconcile_resume_xyz(
         else:
             tmp.write_text("", encoding="utf-8")
         os.replace(tmp, structures_path)
+
+
+def _mpi_bcast_work_flag(local_flag: bool) -> bool:
+    """Broadcast whether MPI ranks have pending frames or references."""
+    try:
+        from mpi4py import MPI  # type: ignore[import-not-found] # noqa: PLC0415
+
+        comm = MPI.COMM_WORLD
+        if int(comm.Get_size()) > 1:
+            return bool(comm.bcast(bool(local_flag), root=0))
+    except Exception:  # noqa: BLE001 - single-rank or unit test without MPI
+        pass
+    return bool(local_flag)
 
 
 def _load_seed_positions(seed_from: str | Path) -> dict[int, np.ndarray]:
@@ -1116,12 +1305,6 @@ def run_relax(
 
     inputs = [Path(path) for path in inputs]
     frames = read_frames(inputs)
-    if seed_from is not None:
-        seeded = _load_seed_positions(seed_from)
-        for idx, frame in enumerate(frames):
-            pos = seeded.get(idx)
-            if pos is not None and pos.shape == frame.positions.shape:
-                frame.set_positions(pos)
 
     first = 0 if start is None else int(start)
     last = len(frames) if stop is None else int(stop)
@@ -1130,6 +1313,22 @@ def run_relax(
             f"Invalid frame interval [{first}, {last}) for {len(frames)} "
             "frames."
         )
+    # Build clean reference fragments BEFORE seed_from mutates frame coords.
+    reference_plan: (
+        tuple[dict[str, Atoms], dict[tuple[str, str], Atoms]] | None
+    ) = None
+    if reference:
+        reference_plan = _reference_plan(
+            [frames[index] for index in range(first, last)],
+            n_substrate,
+        )
+    if seed_from is not None:
+        seeded = _load_seed_positions(seed_from)
+        for idx, frame in enumerate(frames):
+            pos = seeded.get(idx)
+            if pos is not None and pos.shape == frame.positions.shape:
+                frame.set_positions(pos)
+
     gpus = float(gpus_per_actor)
     if not np.isfinite(gpus) or gpus < 0.0:
         raise ValueError(f"gpus_per_actor must be non-negative, got {gpus}.")
@@ -1150,16 +1349,9 @@ def run_relax(
     todo = [index for index in range(first, last) if index not in done]
     sizes = {index: _n_substrate(frames[index], n_substrate) for index in todo}
 
-    reference_plan: (
-        tuple[dict[str, Atoms], dict[tuple[str, str], Atoms]] | None
-    ) = None
     reference_jobs: list[tuple[Any, str, Atoms]] = []
     pool_reference_results: dict[Any, float] = {}
-    if reference:
-        reference_plan = _reference_plan(
-            [frames[index] for index in range(first, last)],
-            n_substrate,
-        )
+    if reference and reference_plan is not None:
         sub_atoms, conf_atoms = reference_plan
         if resolved == "serial":
             _set_threads(threads)
@@ -1222,17 +1414,21 @@ def run_relax(
             reference_jobs=reference_jobs,
             reference_results=pool_reference_results,
         )
-    elif resolved == "mpi" and (items or reference_jobs):
-        eff_mpi_workers = 0 if n_jobs < 0 else workers
-        results = _iter_mpi(
-            items,
-            settings,
-            eff_mpi_workers,
-            cpus,
-            pool_info,
-            reference_jobs=reference_jobs,
-            reference_results=pool_reference_results,
-        )
+    elif resolved == "mpi":
+        has_work = _mpi_bcast_work_flag(bool(items or reference_jobs))
+        if has_work:
+            eff_mpi_workers = 0 if n_jobs < 0 else workers
+            results = _iter_mpi(
+                items,
+                settings,
+                eff_mpi_workers,
+                cpus,
+                pool_info,
+                reference_jobs=reference_jobs,
+                reference_results=pool_reference_results,
+            )
+        else:
+            results = ()
     elif not items:
         results = ()
     elif resolved == "joblib":

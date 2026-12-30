@@ -37,8 +37,8 @@ Conventions for AI coding agents working in this repository.
 
 `adsorption` enumerates, screens, deduplicates and relaxes adsorption
 configurations on top of ASE. Python 3.12-3.13, build backend `uv_build`.
-Core dependencies: `arrayff>=0.4.0` (neighbour lists, Lennard-Jones,
-optimizers, and multi-backend parallelism) and `graphatoms>=4.1.0` (graphs
+Core dependencies: `arrayff>=0.4.1` (neighbour lists, Lennard-Jones,
+optimizers, and multi-backend parallelism) and `graphatoms>=4.2.0` (graphs
 and systems, local adsorption keys, Array API, RDKit helpers).
 
 Sources live in `src/adsorption`, tests in `src/tests`:

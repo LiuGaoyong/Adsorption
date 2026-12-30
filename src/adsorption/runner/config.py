@@ -22,6 +22,10 @@ _ADSORBATE_KEYS = (
     "charge",
     "dihedrals",
     "max_rotamers",
+    "filter_clashes",
+    "clash_scale",
+    "include_polar_xh",
+    "preserve_chirality",
 )
 
 @dataclass(frozen=True)

@@ -292,21 +292,44 @@ def analyse_runs(
         for atoms in frames:
             label = str(atoms.info.get("label", "unknown"))
             converged = bool(atoms.info.get("converged", False))
+            raw_e = atoms.info.get(ENERGY_KEY)
+            e_finite = False
+            if raw_e is not None:
+                try:
+                    e_finite = bool(np.isfinite(float(raw_e)))
+                except (TypeError, ValueError):
+                    e_finite = False
             usable = (
                 label in allowed
-                and ENERGY_KEY in atoms.info
+                and e_finite
                 and (converged or not require_converged)
             )
             if usable:
                 owner.append(name)
                 pool.append(atoms)
             else:
-                reason = label if label not in allowed else "unconverged"
+                if label not in allowed:
+                    reason = label
+                elif not e_finite:
+                    reason = "non_finite_energy"
+                else:
+                    reason = "unconverged"
                 wasted[name][reason] += 1
     if not pool:
         raise ValueError("No run holds a usable relaxed structure.")
 
-    sizes = [int(atoms.info["n_substrate"]) for atoms in pool]
+    sizes: list[int] = []
+    for atoms in pool:
+        n_sub = int(atoms.info["n_substrate"])
+        raw_clean = atoms.info.get("n_clean_substrate")
+        if (
+            isinstance(raw_clean, (int, np.integer))
+            and not isinstance(raw_clean, bool)
+            and 0 < int(raw_clean) <= n_sub
+        ):
+            sizes.append(int(raw_clean))
+        else:
+            sizes.append(n_sub)
     energies = np.array([float(atoms.info[ENERGY_KEY]) for atoms in pool])
     if clustering == "two_level":
         if len(set(sizes)) != 1:
